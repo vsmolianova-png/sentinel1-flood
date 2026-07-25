@@ -12,13 +12,17 @@
  * capacity. Materialising the samples decouples the expensive part
  * from everything downstream, and batch tasks get far more headroom
  * than interactive ones.
+ *
+ * FIX in this version: geometries are retained. Export.table.toAsset
+ * rejects null-geometry features ("Unable to export features with null
+ * geometry"); only CSV exports to Drive tolerate them.
  **********************************************************************/
 
 
 /* ---- SET THIS ---------------------------------------------------- */
 // Legacy form:  'users/YOUR_USERNAME/s1_water_samples_v5'
 // Cloud form:   'projects/YOUR_PROJECT/assets/s1_water_samples_v5'
-var OUTPUT_ASSET = 'users/vsmolianova/s1_water_samples_v5';
+var OUTPUT_ASSET = 'users/YOUR_USERNAME/s1_water_samples_v5';
 /* ------------------------------------------------------------------ */
 
 
@@ -184,12 +188,10 @@ for (var j = 0; j < hardNegativeRegions.length; j++) {
 allSamples = allSamples.merge(
   samplePaired({name: 'Georgian Bay', aoi: testAoi}, 999, 'georgian'));
 
-// Geometries dropped before export. They are not needed for training
-// and removing them makes the asset much smaller and faster to load.
-var exportSamples = allSamples.map(function(f) { return f.setGeometry(null); });
-
+// Geometries retained — toAsset rejects null-geometry features, and
+// keeping the points lets you map spatially where errors fall later.
 Export.table.toAsset({
-  collection: exportSamples,
+  collection: allSamples,
   description: 's1_water_samples_v5',
   assetId: OUTPUT_ASSET
 });
@@ -198,7 +200,7 @@ Export.table.toAsset({
 // running the threshold sweep outside Earth Engine entirely.
 /*
 Export.table.toDrive({
-  collection: exportSamples,
+  collection: allSamples,
   description: 's1_water_samples_v5_csv',
   folder: 'GEE_flood_exports',
   fileFormat: 'CSV'
