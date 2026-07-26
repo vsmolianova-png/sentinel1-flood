@@ -1,0 +1,206 @@
+/**********************************************************************
+ * SCRIPT A — SAMPLING ONLY
+ * ------------------------------------------------------------------
+ * Builds every composite once, samples it, and exports the points to
+ * an Earth Engine asset. Nothing is trained or evaluated here.
+ *
+ * Run this, start the export task, wait for it to finish (typically
+ * 10-30 minutes), then move to Script B.
+ *
+ * Why: interactive Code Editor requests re-evaluate the entire graph
+ * on every print, so 19 composites plus a threshold sweep exceeded
+ * capacity. Materialising the samples decouples the expensive part
+ * from everything downstream, and batch tasks get far more headroom
+ * than interactive ones.
+ **********************************************************************/
+
+
+/* ---- SET THIS ---------------------------------------------------- */
+// Legacy form:  'users/YOUR_USERNAME/s1_water_samples_v5'
+// Cloud form:   'projects/YOUR_PROJECT/assets/s1_water_samples_v5'
+var OUTPUT_ASSET = 'users/YOUR_USERNAME/s1_water_samples_v5';
+/* ------------------------------------------------------------------ */
+
+
+var regions = [
+  {name: 'Toronto',               aoi: ee.Geometry.Rectangle([-79.65,  43.55, -79.10,  43.90])},
+  {name: 'Lake Simcoe',           aoi: ee.Geometry.Rectangle([-79.75,  44.20, -79.10,  44.65])},
+  {name: 'Ottawa River',          aoi: ee.Geometry.Rectangle([-76.40,  45.25, -75.25,  45.70])},
+  {name: 'Nile Egypt',            aoi: ee.Geometry.Rectangle([ 30.60,  29.60,  31.60,  30.40])},
+  {name: 'Amazon Brazil',         aoi: ee.Geometry.Rectangle([-60.80,  -3.50, -59.60,  -2.60])},
+  {name: 'Mekong Delta Vietnam',  aoi: ee.Geometry.Rectangle([105.10,   9.70, 106.20,  10.60])},
+  {name: 'Great Salt Lake USA',   aoi: ee.Geometry.Rectangle([-112.75, 40.55, -111.75, 41.45])},
+  {name: 'Netherlands Coast',     aoi: ee.Geometry.Rectangle([  4.00,  51.80,   5.20,  52.60])},
+  {name: 'Florida Everglades',    aoi: ee.Geometry.Rectangle([-81.30,  25.00, -80.20,  26.10])},
+  {name: 'Bangladesh Floodplain', aoi: ee.Geometry.Rectangle([ 89.50,  23.00,  91.00,  24.20])}
+];
+
+var hardNegativeRegions = [
+  {name: 'HN Thar Desert',    aoi: ee.Geometry.Rectangle([ 70.50,  26.50,  71.80,  27.60])},
+  {name: 'HN Rub al Khali',   aoi: ee.Geometry.Rectangle([ 50.00,  19.50,  51.30,  20.50])},
+  {name: 'HN Atacama Chile',  aoi: ee.Geometry.Rectangle([-69.60, -24.00, -68.60, -23.10])},
+  {name: 'HN Sindh Desert',   aoi: ee.Geometry.Rectangle([ 68.60,  25.20,  69.60,  26.00])},
+  {name: 'HN Sonoran USA',    aoi: ee.Geometry.Rectangle([-114.00, 32.40, -113.00, 33.20])},
+  {name: 'HN Taklamakan',     aoi: ee.Geometry.Rectangle([ 82.00,  38.50,  83.20,  39.40])},
+  {name: 'HN Egypt W Desert', aoi: ee.Geometry.Rectangle([ 29.60,  28.60,  30.50,  29.40])},
+  {name: 'HN Mojave USA',     aoi: ee.Geometry.Rectangle([-116.40, 34.60, -115.50, 35.30])},
+  {name: 'HN Karakum TKM',    aoi: ee.Geometry.Rectangle([ 59.00,  39.00,  60.00,  39.80])}
+];
+
+var testAoi = ee.Geometry.Rectangle([-81.30, 44.55, -80.00, 45.35]); // Georgian Bay
+
+var trainStart = '2024-04-01';
+var trainEnd   = '2024-10-01';
+
+var samplesPerClassPerRegion = 1000;
+var hardNegativesPerRegion   = 700;
+
+var NO_DATA_SENTINEL     = -999;
+var USE_TERRAIN_FEATURES = true;
+var APPLY_SPECKLE_FILTER = true;
+var SPECKLE_RADIUS_M     = 30;
+
+var WATER_OCC_THRESHOLD    = 90;
+var NONWATER_OCC_THRESHOLD = 2;
+
+var bands = ['VV', 'VH', 'VV_VH_ratio', 'VV_texture', 'VH_texture', 'VV_minus_VH'];
+if (USE_TERRAIN_FEATURES) { bands = bands.concat(['HAND', 'slope']); }
+
+var occurrence = ee.Image('JRC/GSW1_4/GlobalSurfaceWater').select('occurrence');
+
+var terrainStack = ee.Image('MERIT/Hydro/v1_0_1').select('hnd')
+  .unmask(0).rename('HAND')
+  .addBands(ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).rename('slope'));
+
+
+function getS1Collection(aoi, start, end, orbitPass, relOrbit) {
+  var s1 = ee.ImageCollection('COPERNICUS/S1_GRD')
+    .filterBounds(aoi).filterDate(start, end)
+    .filter(ee.Filter.eq('instrumentMode', 'IW'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+    .select(['VV', 'VH']);
+  if (orbitPass) { s1 = s1.filter(ee.Filter.eq('orbitProperties_pass', orbitPass)); }
+  if (relOrbit !== null && relOrbit !== undefined) {
+    s1 = s1.filter(ee.Filter.eq('relativeOrbitNumber_start', relOrbit));
+  }
+  return s1;
+}
+
+// No print() anywhere in this script. Each print is a separate full
+// evaluation of the graph, and those were a large part of what pushed
+// the interactive run past its capacity limit.
+function makeS1Image(aoi, start, end, orbitPass, relOrbit) {
+  var s1 = getS1Collection(aoi, start, end, orbitPass, relOrbit);
+
+  var placeholder = ee.Image.constant([NO_DATA_SENTINEL, NO_DATA_SENTINEL])
+    .rename(['VV', 'VH']).toFloat();
+  var median = ee.Image(ee.Algorithms.If(s1.size().gt(0), s1.median(), placeholder))
+    .clip(aoi);
+
+  var vv = median.select('VV').rename('VV');
+  var vh = median.select('VH').rename('VH');
+
+  if (APPLY_SPECKLE_FILTER) {
+    var sk = ee.Kernel.circle({radius: SPECKLE_RADIUS_M, units: 'meters'});
+    vv = vv.focal_median({kernel: sk}).rename('VV');
+    vh = vh.focal_median({kernel: sk}).rename('VH');
+  }
+
+  var ratio = vv.divide(vh).rename('VV_VH_ratio');
+  var diff  = vv.subtract(vh).rename('VV_minus_VH');
+
+  var tk = ee.Kernel.circle({radius: 30, units: 'meters'});
+  var vvTexture = vv.reduceNeighborhood({reducer: ee.Reducer.stdDev(), kernel: tk})
+                    .rename('VV_texture');
+  var vhTexture = vh.reduceNeighborhood({reducer: ee.Reducer.stdDev(), kernel: tk})
+                    .rename('VH_texture');
+
+  var stack = vv.addBands(vh).addBands(ratio)
+               .addBands(vvTexture).addBands(vhTexture).addBands(diff);
+  if (USE_TERRAIN_FEATURES) { stack = stack.addBands(terrainStack.clip(aoi)); }
+
+  return stack.select(bands);
+}
+
+function makeJrcLabel(aoi) {
+  var water    = occurrence.gt(WATER_OCC_THRESHOLD);
+  var nonWater = occurrence.lt(NONWATER_OCC_THRESHOLD);
+  var label = ee.Image(0).where(water, 1)
+    .updateMask(water.or(nonWater)).rename('class').clip(aoi);
+  var cleanMask = label.mask().focal_min({
+    radius: 1, kernelType: 'square', units: 'pixels'});
+  return label.updateMask(cleanMask).rename('class');
+}
+
+function makeLandOnlyLabel(aoi) {
+  return ee.Image(0).rename('class')
+    .updateMask(occurrence.unmask(0).lt(NONWATER_OCC_THRESHOLD)).clip(aoi);
+}
+
+function dropSentinel(fc) { return fc.filter(ee.Filter.gt('VV', -500)); }
+
+// tileScale raised from 4 to 8 to cut peak memory per tile.
+function samplePaired(regionObj, seed, sourceTag) {
+  return dropSentinel(
+    makeS1Image(regionObj.aoi, trainStart, trainEnd, null, null)
+      .addBands(makeJrcLabel(regionObj.aoi))
+      .stratifiedSample({
+        numPoints: samplesPerClassPerRegion, classBand: 'class',
+        region: regionObj.aoi, scale: 10, seed: seed,
+        geometries: true, dropNulls: true, tileScale: 8
+      })
+  ).map(function(f) {
+    return f.set('region', regionObj.name).set('source', sourceTag);
+  });
+}
+
+function sampleHardNegatives(regionObj, seed) {
+  return dropSentinel(
+    makeS1Image(regionObj.aoi, trainStart, trainEnd, null, null)
+      .addBands(makeLandOnlyLabel(regionObj.aoi))
+      .stratifiedSample({
+        numPoints: 0, classBand: 'class',
+        classValues: [0], classPoints: [hardNegativesPerRegion],
+        region: regionObj.aoi, scale: 10, seed: seed,
+        geometries: true, dropNulls: true, tileScale: 8
+      })
+  ).map(function(f) {
+    return f.set('region', regionObj.name).set('source', 'hardneg');
+  });
+}
+
+var allSamples = ee.FeatureCollection([]);
+
+for (var i = 0; i < regions.length; i++) {
+  allSamples = allSamples.merge(samplePaired(regions[i], i + 10, 'paired'));
+}
+for (var j = 0; j < hardNegativeRegions.length; j++) {
+  allSamples = allSamples.merge(sampleHardNegatives(hardNegativeRegions[j], j + 200));
+}
+
+// Georgian Bay goes into the same asset tagged 'georgian', so Script B
+// does no sampling at all. It is filtered out of training there.
+allSamples = allSamples.merge(
+  samplePaired({name: 'Georgian Bay', aoi: testAoi}, 999, 'georgian'));
+
+// Geometries dropped before export. They are not needed for training
+// and removing them makes the asset much smaller and faster to load.
+var exportSamples = allSamples.map(function(f) { return f.setGeometry(null); });
+
+Export.table.toAsset({
+  collection: exportSamples,
+  description: 's1_water_samples_v5',
+  assetId: OUTPUT_ASSET
+});
+
+// Optional CSV backup — useful for inspecting feature distributions or
+// running the threshold sweep outside Earth Engine entirely.
+/*
+Export.table.toDrive({
+  collection: exportSamples,
+  description: 's1_water_samples_v5_csv',
+  folder: 'GEE_flood_exports',
+  fileFormat: 'CSV'
+});
+*/
