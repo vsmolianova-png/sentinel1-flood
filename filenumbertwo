@@ -1,0 +1,223 @@
+/**********************************************************************
+ * SCRIPT B2 — FLOOD MAP (imagery, costs quota)
+ * ------------------------------------------------------------------
+ * Everything here touches Sentinel-1 rasters, so this is where the
+ * EECU goes. Written lean:
+ *   - no Map.addLayer by default (tile rendering bills on every pan
+ *     and zoom, and it is easy to spend more panning than computing)
+ *   - no probability raster export
+ *   - statistics at 200 m instead of 100 m
+ *   - one export, the 10 m binary flood map
+ *
+ * Set WATER_PROB_THRESHOLD from B1's sweep before running.
+ **********************************************************************/
+
+var SAMPLE_ASSET = 'users/vsmolianova/s1_water_samples_v5';
+
+var USE_TERRAIN_FEATURES = true;
+var WATER_PROB_THRESHOLD = 0.50;   // <-- set from B1
+
+var SHOW_MAP_LAYERS = false;       // true only when you want to inspect
+
+// ---- FLOOD EVENT: Sylhet, Bangladesh, June 2022 ----
+var floodAoi = ee.Geometry.Rectangle([91.00, 24.40, 92.20, 25.20]);
+var preStart    = '2022-03-01';
+var preEnd      = '2022-04-20';
+var duringStart = '2022-06-16';
+var duringEnd   = '2022-06-26';
+
+var ORBIT_PASS     = 'DESCENDING';
+var RELATIVE_ORBIT = 150;
+
+var PERMANENT_OCC_THRESHOLD = 80;
+
+var APPLY_SPECKLE_FILTER = true;
+var SPECKLE_RADIUS_M     = 30;
+var REQUIRE_VV_DROP      = true;
+var MIN_VV_DROP_DB       = 1.5;
+var MAX_SLOPE_DEG        = 5;
+var MAX_HAND_M           = 25;
+var MIN_FLOOD_PIXELS     = 8;
+
+var NO_DATA_SENTINEL = -999;
+var STATS_SCALE   = 200;
+var EXPORT_SCALE  = 10;
+var EXPORT_FOLDER = 'GEE_flood_exports';
+
+var bands = ['VV', 'VH', 'VV_VH_ratio', 'VV_texture', 'VH_texture', 'VV_minus_VH'];
+if (USE_TERRAIN_FEATURES) { bands = bands.concat(['HAND', 'slope']); }
+
+var occurrence = ee.Image('JRC/GSW1_4/GlobalSurfaceWater').select('occurrence');
+
+var terrainStack = ee.Image('MERIT/Hydro/v1_0_1').select('hnd')
+  .unmask(0).rename('HAND')
+  .addBands(ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).rename('slope'));
+
+
+/* ==================================================================
+ * 1. TRAIN (cheap — table only)
+ * ================================================================== */
+
+var modelPool = ee.FeatureCollection(SAMPLE_ASSET)
+  .filter(ee.Filter.neq('source', 'georgian'));
+
+var classifierProb = ee.Classifier.smileRandomForest({
+  numberOfTrees: 200, seed: 42
+}).train({
+  features: modelPool.randomColumn('random', 99).filter(ee.Filter.lt('random', 0.7)),
+  classProperty: 'class',
+  inputProperties: bands
+}).setOutputMode('PROBABILITY');
+
+// If you exported the classifier from B1, this is cheaper and
+// guarantees an identical model:
+// var classifierProb = ee.Classifier.load('users/vsmolianova/s1_water_RF_v5')
+//   .setOutputMode('PROBABILITY');
+
+
+/* ==================================================================
+ * 2. COMPOSITES
+ * ==================================================================
+ * Must stay identical to Script A's version, or the features at
+ * inference will not match those at training. That failure is silent.
+ * ================================================================== */
+
+function getS1Collection(aoi, start, end, orbitPass, relOrbit) {
+  var s1 = ee.ImageCollection('COPERNICUS/S1_GRD')
+    .filterBounds(aoi).filterDate(start, end)
+    .filter(ee.Filter.eq('instrumentMode', 'IW'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+    .select(['VV', 'VH']);
+  if (orbitPass) { s1 = s1.filter(ee.Filter.eq('orbitProperties_pass', orbitPass)); }
+  if (relOrbit !== null && relOrbit !== undefined) {
+    s1 = s1.filter(ee.Filter.eq('relativeOrbitNumber_start', relOrbit));
+  }
+  return s1;
+}
+
+function makeS1Image(aoi, start, end, orbitPass, relOrbit) {
+  var s1 = getS1Collection(aoi, start, end, orbitPass, relOrbit);
+
+  var placeholder = ee.Image.constant([NO_DATA_SENTINEL, NO_DATA_SENTINEL])
+    .rename(['VV', 'VH']).toFloat();
+  var median = ee.Image(ee.Algorithms.If(s1.size().gt(0), s1.median(), placeholder))
+    .clip(aoi);
+
+  var vv = median.select('VV').rename('VV');
+  var vh = median.select('VH').rename('VH');
+
+  if (APPLY_SPECKLE_FILTER) {
+    var sk = ee.Kernel.circle({radius: SPECKLE_RADIUS_M, units: 'meters'});
+    vv = vv.focal_median({kernel: sk}).rename('VV');
+    vh = vh.focal_median({kernel: sk}).rename('VH');
+  }
+
+  var ratio = vv.divide(vh).rename('VV_VH_ratio');
+  var diff  = vv.subtract(vh).rename('VV_minus_VH');
+
+  var tk = ee.Kernel.circle({radius: 30, units: 'meters'});
+  var vvTexture = vv.reduceNeighborhood({reducer: ee.Reducer.stdDev(), kernel: tk})
+                    .rename('VV_texture');
+  var vhTexture = vh.reduceNeighborhood({reducer: ee.Reducer.stdDev(), kernel: tk})
+                    .rename('VH_texture');
+
+  var stack = vv.addBands(vh).addBands(ratio)
+               .addBands(vvTexture).addBands(vhTexture).addBands(diff);
+  if (USE_TERRAIN_FEATURES) { stack = stack.addBands(terrainStack.clip(aoi)); }
+
+  return stack.select(bands);
+}
+
+var preImage    = makeS1Image(floodAoi, preStart, preEnd, ORBIT_PASS, RELATIVE_ORBIT);
+var duringImage = makeS1Image(floodAoi, duringStart, duringEnd, ORBIT_PASS, RELATIVE_ORBIT);
+
+var preWater    = preImage.classify(classifierProb).gte(WATER_PROB_THRESHOLD).rename('pre_water');
+var duringWater = duringImage.classify(classifierProb).gte(WATER_PROB_THRESHOLD).rename('during_water');
+
+
+/* ==================================================================
+ * 3. FLOOD DEFINITION
+ * ==================================================================
+ *   flood = water DURING
+ *           AND not water BEFORE
+ *           AND not JRC permanent water
+ *           AND (optional) VV dropped by >= MIN_VV_DROP_DB
+ * ================================================================== */
+
+var permanentWater = occurrence.gte(PERMANENT_OCC_THRESHOLD)
+  .unmask(0).clip(floodAoi).rename('permanent_water');
+
+var dVV = duringImage.select('VV').subtract(preImage.select('VV')).rename('dVV');
+
+var floodRaw = duringWater.eq(1).and(preWater.eq(0)).and(permanentWater.eq(0));
+if (REQUIRE_VV_DROP) {
+  floodRaw = floodRaw.and(dVV.lte(-MIN_VV_DROP_DB));
+}
+floodRaw = floodRaw.rename('flood');
+
+
+/* ==================================================================
+ * 4. REFINEMENT
+ * ================================================================== */
+
+var slopeMask = ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).lt(MAX_SLOPE_DEG);
+var handMask  = ee.Image('MERIT/Hydro/v1_0_1').select('hnd').lt(MAX_HAND_M).unmask(1);
+
+var floodFinal = floodRaw.updateMask(slopeMask).updateMask(handMask)
+  .selfMask()
+  .connectedPixelCount(25, true)
+  .gte(MIN_FLOOD_PIXELS)
+  .unmask(0)
+  .clip(floodAoi)
+  .rename('flood')
+  .uint8();
+
+
+/* ==================================================================
+ * 5. MINIMAL DIAGNOSTICS
+ * ==================================================================
+ * Three prints. Mean VV should FALL between the windows; if it rises,
+ * the pre-window is wetter than the during-window and the difference
+ * is inverted. Areas at 200 m are indicative only — the exact 10 m
+ * figures come from the export.
+ * ================================================================== */
+
+var areaImage = ee.Image.pixelArea().divide(1e6);
+
+print('Mean VV BEFORE / DURING (dB):',
+  preImage.select('VV').rename('before')
+    .addBands(duringImage.select('VV').rename('during'))
+    .reduceRegion({reducer: ee.Reducer.mean(), geometry: floodAoi,
+      scale: STATS_SCALE, maxPixels: 1e10, tileScale: 8}));
+
+print('Areas km2 (indicative, ' + STATS_SCALE + ' m):',
+  areaImage.updateMask(preWater.eq(1)).rename('water_before')
+    .addBands(areaImage.updateMask(duringWater.eq(1)).rename('water_during'))
+    .addBands(areaImage.updateMask(floodFinal.eq(1)).rename('flood_final'))
+    .reduceRegion({reducer: ee.Reducer.sum(), geometry: floodAoi,
+      scale: STATS_SCALE, maxPixels: 1e10, tileScale: 8}));
+
+if (SHOW_MAP_LAYERS) {
+  Map.centerObject(floodAoi, 9);
+  Map.addLayer(floodFinal.selfMask(), {palette: ['ff3b30']}, 'FLOOD EXTENT');
+  Map.addLayer(permanentWater.selfMask(), {palette: ['0b4f9e']}, 'JRC permanent', false);
+}
+
+
+/* ==================================================================
+ * 6. EXPORT
+ * ================================================================== */
+
+Export.image.toDrive({
+  image: floodFinal,
+  description: 'S1_RF_flood_binary_10m',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'S1_RF_flood_binary_10m',
+  region: floodAoi,
+  scale: EXPORT_SCALE,
+  crs: 'EPSG:4326',
+  maxPixels: 1e13,
+  fileFormat: 'GeoTIFF',
+  formatOptions: {cloudOptimized: true, noData: 255}
+});
