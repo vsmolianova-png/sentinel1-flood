@@ -1,0 +1,133 @@
+/**********************************************************************
+ * SCRIPT B1 — TRAIN AND EVALUATE (table operations only)
+ * ------------------------------------------------------------------
+ * Loads the sample asset, trains the forest, prints every accuracy
+ * figure and the full threshold sweep. Touches no imagery, renders no
+ * map layers, so the EECU cost is close to zero.
+ *
+ * Run this first, decide the threshold, then run B2.
+ **********************************************************************/
+
+var SAMPLE_ASSET = 'users/vsmolianova/s1_water_samples_v5';
+
+var USE_TERRAIN_FEATURES = true;
+
+var bands = ['VV', 'VH', 'VV_VH_ratio', 'VV_texture', 'VH_texture', 'VV_minus_VH'];
+if (USE_TERRAIN_FEATURES) { bands = bands.concat(['HAND', 'slope']); }
+
+
+/* ==================================================================
+ * 1. LOAD
+ * ================================================================== */
+
+var allSamples = ee.FeatureCollection(SAMPLE_ASSET);
+
+var modelPool       = allSamples.filter(ee.Filter.neq('source', 'georgian'));
+var georgianSamples = allSamples.filter(ee.Filter.eq('source', 'georgian'));
+
+print('Samples loaded:', allSamples.size());
+print('  training pool:', modelPool.size());
+print('  water:', modelPool.filter(ee.Filter.eq('class', 1)).size());
+print('  land:',  modelPool.filter(ee.Filter.eq('class', 0)).size());
+print('  Georgian Bay hold-out:', georgianSamples.size());
+
+
+/* ==================================================================
+ * 2. TRAIN
+ * ================================================================== */
+
+var random = modelPool.randomColumn('random', 99);
+var trainSamples        = random.filter(ee.Filter.lt('random', 0.7));
+var internalTestSamples = random.filter(ee.Filter.gte('random', 0.7));
+
+var classifierRaw = ee.Classifier.smileRandomForest({
+  numberOfTrees: 200, seed: 42
+}).train({
+  features: trainSamples, classProperty: 'class', inputProperties: bands
+});
+
+var classifierProb = classifierRaw.setOutputMode('PROBABILITY');
+
+
+/* ==================================================================
+ * 3. ACCURACY
+ * ================================================================== */
+
+var matrix = internalTestSamples.classify(classifierRaw)
+  .errorMatrix('class', 'classification');
+
+print('--- INTERNAL ACCURACY at argmax ---');
+print('Confusion matrix:', matrix);
+print('Overall accuracy:', matrix.accuracy());
+print('Kappa:', matrix.kappa());
+print('Producer accuracy:', matrix.producersAccuracy());
+print('User accuracy:', matrix.consumersAccuracy());
+
+// The decisive check. HAND at or near the top means terrain is doing
+// the separating and water recall should recover from v4's 77.9%.
+// HAND ranking low means the overlap is not topographic, and the
+// tradeoff has to be handled purely by threshold choice.
+print('Variable importance:', ee.Dictionary(classifierRaw.explain()).get('importance'));
+
+var hardNegTest = internalTestSamples.filter(ee.Filter.eq('source', 'hardneg'));
+var pairedLandTest = internalTestSamples
+  .filter(ee.Filter.eq('source', 'paired')).filter(ee.Filter.eq('class', 0));
+
+print('Desert false-water rate (argmax):',
+  hardNegTest.classify(classifierRaw).filter(ee.Filter.eq('classification', 1)).size()
+    .divide(hardNegTest.size()));
+print('Shoreline false-water rate (argmax):',
+  pairedLandTest.classify(classifierRaw).filter(ee.Filter.eq('classification', 1)).size()
+    .divide(pairedLandTest.size()));
+
+var georgianMatrix = georgianSamples.classify(classifierRaw)
+  .errorMatrix('class', 'classification');
+print('--- INDEPENDENT AOI (Georgian Bay), argmax ---');
+print('Confusion matrix:', georgianMatrix);
+print('Overall accuracy:', georgianMatrix.accuracy());
+print('Kappa:', georgianMatrix.kappa());
+
+
+/* ==================================================================
+ * 4. THRESHOLD SWEEP
+ * ==================================================================
+ * Desert false-water falls as the threshold rises; water recall falls
+ * with it; shoreline false-water barely moves. Pick where the desert
+ * curve flattens, not where accuracy peaks.
+ * ================================================================== */
+
+var gbWaterProb = georgianSamples.filter(ee.Filter.eq('class', 1)).classify(classifierProb);
+var gbLandProb  = georgianSamples.filter(ee.Filter.eq('class', 0)).classify(classifierProb);
+var hnProb      = hardNegTest.classify(classifierProb);
+
+var gbWaterN = gbWaterProb.size();
+var gbLandN  = gbLandProb.size();
+var hnN      = hnProb.size();
+
+var thresholds = [0.30, 0.40, 0.50, 0.60, 0.70, 0.80];
+for (var t = 0; t < thresholds.length; t++) {
+  var th = thresholds[t];
+  print('threshold ' + th.toFixed(2), ee.Dictionary({
+    GB_water_recall: gbWaterProb.filter(ee.Filter.gte('classification', th))
+      .size().divide(gbWaterN),
+    GB_land_false_water: gbLandProb.filter(ee.Filter.gte('classification', th))
+      .size().divide(gbLandN),
+    desert_false_water: hnProb.filter(ee.Filter.gte('classification', th))
+      .size().divide(hnN)
+  }));
+}
+
+
+/* ==================================================================
+ * 5. OPTIONAL — SAVE THE CLASSIFIER
+ * ==================================================================
+ * Storing the trained forest means B2 does not retrain, which saves a
+ * little compute and guarantees B1 and B2 use exactly the same model.
+ * ================================================================== */
+/*
+Export.classifier.toAsset({
+  classifier: classifierRaw,
+  description: 's1_water_RF_v5',
+  assetId: 'users/vsmolianova/s1_water_RF_v5'
+});
+*/
