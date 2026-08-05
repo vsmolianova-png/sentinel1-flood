@@ -1,0 +1,181 @@
+/**********************************************************************
+ * B2-DIAG — ONE RUN, DECIDES THE REMAINING QUESTION
+ * ------------------------------------------------------------------
+ * Reference (UNOSAT, 18 & 21 June 2022): flooded cropland alone was
+ * 2,400 km2 in Sunamganj and 1,900 km2 in Sylhet district. This AOI
+ * covers a large share of both. Our pipeline reported water_during
+ * 240 km2 and flood_final 138 km2 on 23 June.
+ *
+ * Two candidate explanations remain:
+ *   (a) the RF is rejecting water that IS radiometrically dark, in
+ *       which case a lower probability threshold recovers it;
+ *   (b) the water is not dark at all — it sits under rice and haor
+ *       vegetation where double-bounce holds VV near -13 to -16 dB —
+ *       in which case no threshold on an open-water-trained model
+ *       finds it, and the training labels are the problem.
+ *
+ * The naive dB ladder is the discriminator. If VV < -13 dB covers
+ * thousands of km2 while the RF at 0.20 covers hundreds, the RF is
+ * the bottleneck. If the dB ladder is also small, the water was
+ * genuinely not dark on 23 June.
+ *
+ * Everything runs on the SAME two composites, so this costs barely
+ * more than a normal B2 run.
+ **********************************************************************/
+
+var SAMPLE_ASSET = 'users/vsmolianova/s1_water_samples_v5';
+
+var USE_TERRAIN_FEATURES = true;
+
+var floodAoi = ee.Geometry.Rectangle([91.00, 24.40, 92.20, 25.20]);
+var preStart    = '2022-03-01';
+var preEnd      = '2022-04-20';
+var duringStart = '2022-06-16';
+var duringEnd   = '2022-06-26';
+
+var ORBIT_PASS     = 'DESCENDING';
+var RELATIVE_ORBIT = 150;
+
+var APPLY_SPECKLE_FILTER = true;
+var SPECKLE_RADIUS_M     = 30;
+var NO_DATA_SENTINEL     = -999;
+
+var STATS_SCALE = 200;   // indicative only; 10 m figures come from export
+
+var bands = ['VV', 'VH', 'VV_VH_ratio', 'VV_texture', 'VH_texture', 'VV_minus_VH'];
+if (USE_TERRAIN_FEATURES) { bands = bands.concat(['HAND', 'slope']); }
+
+var occurrence = ee.Image('JRC/GSW1_4/GlobalSurfaceWater').select('occurrence');
+var terrainStack = ee.Image('MERIT/Hydro/v1_0_1').select('hnd')
+  .unmask(0).rename('HAND')
+  .addBands(ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).rename('slope'));
+
+
+/* ---- classifier (cheap, table only) ------------------------------ */
+
+var classifierProb = ee.Classifier.smileRandomForest({
+  numberOfTrees: 200, seed: 42
+}).train({
+  features: ee.FeatureCollection(SAMPLE_ASSET)
+    .filter(ee.Filter.neq('source', 'georgian'))
+    .randomColumn('random', 99).filter(ee.Filter.lt('random', 0.7)),
+  classProperty: 'class',
+  inputProperties: bands
+}).setOutputMode('PROBABILITY');
+
+
+/* ---- composites (identical recipe to Script A) ------------------- */
+
+function getS1(aoi, start, end, pass, orbit) {
+  var s1 = ee.ImageCollection('COPERNICUS/S1_GRD')
+    .filterBounds(aoi).filterDate(start, end)
+    .filter(ee.Filter.eq('instrumentMode', 'IW'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+    .select(['VV', 'VH']);
+  if (pass)  { s1 = s1.filter(ee.Filter.eq('orbitProperties_pass', pass)); }
+  if (orbit) { s1 = s1.filter(ee.Filter.eq('relativeOrbitNumber_start', orbit)); }
+  return s1;
+}
+
+function makeS1Image(aoi, start, end, pass, orbit) {
+  var s1 = getS1(aoi, start, end, pass, orbit);
+  var placeholder = ee.Image.constant([NO_DATA_SENTINEL, NO_DATA_SENTINEL])
+    .rename(['VV', 'VH']).toFloat();
+  var median = ee.Image(ee.Algorithms.If(s1.size().gt(0), s1.median(), placeholder))
+    .clip(aoi);
+
+  var vv = median.select('VV').rename('VV');
+  var vh = median.select('VH').rename('VH');
+
+  if (APPLY_SPECKLE_FILTER) {
+    var sk = ee.Kernel.circle({radius: SPECKLE_RADIUS_M, units: 'meters'});
+    vv = vv.focal_median({kernel: sk}).rename('VV');
+    vh = vh.focal_median({kernel: sk}).rename('VH');
+  }
+
+  var tk = ee.Kernel.circle({radius: 30, units: 'meters'});
+  var stack = vv.addBands(vh)
+    .addBands(vv.divide(vh).rename('VV_VH_ratio'))
+    .addBands(vv.reduceNeighborhood({reducer: ee.Reducer.stdDev(), kernel: tk})
+                .rename('VV_texture'))
+    .addBands(vh.reduceNeighborhood({reducer: ee.Reducer.stdDev(), kernel: tk})
+                .rename('VH_texture'))
+    .addBands(vv.subtract(vh).rename('VV_minus_VH'));
+
+  if (USE_TERRAIN_FEATURES) { stack = stack.addBands(terrainStack.clip(aoi)); }
+  return stack.select(bands);
+}
+
+var preImage    = makeS1Image(floodAoi, preStart, preEnd, ORBIT_PASS, RELATIVE_ORBIT);
+var duringImage = makeS1Image(floodAoi, duringStart, duringEnd, ORBIT_PASS, RELATIVE_ORBIT);
+
+var duringProb = duringImage.classify(classifierProb);
+var vvDuring   = duringImage.select('VV');
+var vhDuring   = duringImage.select('VH');
+
+var areaImage = ee.Image.pixelArea().divide(1e6);
+
+
+/* ==================================================================
+ * DIAGNOSTIC 1 — RF probability ladder
+ * ==================================================================
+ * All in ONE reduceRegion so it costs one pass over the composite
+ * rather than six.
+ * ================================================================== */
+
+print('AOI area (km2):', floodAoi.area({maxError: 100}).divide(1e6));
+
+print('RF water area by probability threshold (km2):',
+  areaImage.updateMask(duringProb.gte(0.50)).rename('p50')
+    .addBands(areaImage.updateMask(duringProb.gte(0.40)).rename('p40'))
+    .addBands(areaImage.updateMask(duringProb.gte(0.30)).rename('p30'))
+    .addBands(areaImage.updateMask(duringProb.gte(0.20)).rename('p20'))
+    .addBands(areaImage.updateMask(duringProb.gte(0.10)).rename('p10'))
+    .reduceRegion({reducer: ee.Reducer.sum(), geometry: floodAoi,
+      scale: STATS_SCALE, maxPixels: 1e10, tileScale: 8}));
+
+
+/* ==================================================================
+ * DIAGNOSTIC 2 — naive dB ladder, no classifier
+ * ==================================================================
+ * -16 dB is the classic open-water cut. -13 and -11 reach into the
+ * flooded-vegetation regime where double-bounce keeps backscatter up.
+ * ================================================================== */
+
+print('Naive VV threshold area (km2):',
+  areaImage.updateMask(vvDuring.lt(-18)).rename('vv_lt_18')
+    .addBands(areaImage.updateMask(vvDuring.lt(-16)).rename('vv_lt_16'))
+    .addBands(areaImage.updateMask(vvDuring.lt(-14)).rename('vv_lt_14'))
+    .addBands(areaImage.updateMask(vvDuring.lt(-13)).rename('vv_lt_13'))
+    .addBands(areaImage.updateMask(vvDuring.lt(-11)).rename('vv_lt_11'))
+    .reduceRegion({reducer: ee.Reducer.sum(), geometry: floodAoi,
+      scale: STATS_SCALE, maxPixels: 1e10, tileScale: 8}));
+
+print('Naive VH threshold area (km2):',
+  areaImage.updateMask(vhDuring.lt(-24)).rename('vh_lt_24')
+    .addBands(areaImage.updateMask(vhDuring.lt(-22)).rename('vh_lt_22'))
+    .addBands(areaImage.updateMask(vhDuring.lt(-20)).rename('vh_lt_20'))
+    .reduceRegion({reducer: ee.Reducer.sum(), geometry: floodAoi,
+      scale: STATS_SCALE, maxPixels: 1e10, tileScale: 8}));
+
+
+/* ==================================================================
+ * DIAGNOSTIC 3 — change-based extent, classifier-free
+ * ==================================================================
+ * The most likely candidate for matching UNOSAT. A pixel that dropped
+ * several dB between March and June changed state, whether or not it
+ * ended up dark enough to look like a lake. This is what standard
+ * operational flood mapping actually keys on.
+ * ================================================================== */
+
+var dVV = duringImage.select('VV').subtract(preImage.select('VV'));
+
+print('VV-drop area, no classifier (km2):',
+  areaImage.updateMask(dVV.lte(-2)).rename('drop_2dB')
+    .addBands(areaImage.updateMask(dVV.lte(-3)).rename('drop_3dB'))
+    .addBands(areaImage.updateMask(dVV.lte(-4)).rename('drop_4dB'))
+    .addBands(areaImage.updateMask(dVV.lte(-5)).rename('drop_5dB'))
+    .addBands(areaImage.updateMask(dVV.lte(-6)).rename('drop_6dB'))
+    .reduceRegion({reducer: ee.Reducer.sum(), geometry: floodAoi,
+      scale: STATS_SCALE, maxPixels: 1e10, tileScale: 8}));
