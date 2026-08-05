@@ -1,0 +1,244 @@
+/**********************************************************************
+ * B4 — MONTH-MATCHED BASELINE
+ * ------------------------------------------------------------------
+ * Replaces the annual JRC occurrence threshold with JRC MONTHLY
+ * RECURRENCE for the event month.
+ *
+ * Why this matters here. Annual `occurrence` asks "what fraction of
+ * all observations, across all months and 37 years, saw water?" Over
+ * a haor floodplain that is close to meaningless: a pixel flooded
+ * every single monsoon and dry every single winter lands near 40%,
+ * indistinguishable from a pixel that is genuinely marginal. The
+ * choice of cutoff then swings our flood figure from 3,753 to 5,831
+ * km2 — a 55% swing, and by far the dominant uncertainty in the
+ * analysis.
+ *
+ * MonthlyRecurrence asks the correct question: in how many years was
+ * this pixel water IN JUNE? A pixel that floods every June is normal
+ * seasonal wetland and should be excluded. A pixel that is dry in most
+ * Junes but wet in June 2022 is flood. This is defensible in a way
+ * that any annual threshold is not.
+ *
+ * Everything else is carried over from B3 unchanged.
+ **********************************************************************/
+
+var SAMPLE_ASSET = 'users/vsmolianova/s1_water_samples_v5';   // fix if needed
+
+var floodAoi = ee.Geometry.Rectangle([91.00, 24.40, 92.20, 25.20]);
+var preStart    = '2022-03-01';
+var preEnd      = '2022-04-20';
+var duringStart = '2022-06-17';
+var duringEnd   = '2022-06-24';
+
+var USE_PASS  = 'DESCENDING';
+var USE_ORBIT = 77;            // 99.9% coverage in both windows
+
+var EVENT_MONTH = 6;           // June
+
+// A pixel that is water in this fraction of Junes is NORMAL seasonal
+// water, not flood. 50 = water in at least half of observed Junes.
+var NORMAL_JUNE_RECURRENCE = 50;
+
+var USE_TERRAIN_FEATURES = true;
+var APPLY_SPECKLE_FILTER = true;
+var SPECKLE_RADIUS_M     = 30;
+var NO_DATA_SENTINEL     = -999;
+var STATS_SCALE          = 200;
+
+var FLOOD_VV_DROP_DB    = 4.0;
+var EXCLUDE_PRE_WATER_P = 0.50;
+var MAX_SLOPE_DEG       = 5;
+var MIN_FLOOD_PIXELS    = 8;
+
+var bands = ['VV', 'VH', 'VV_VH_ratio', 'VV_texture', 'VH_texture', 'VV_minus_VH'];
+if (USE_TERRAIN_FEATURES) { bands = bands.concat(['HAND', 'slope']); }
+
+var areaImage = ee.Image.pixelArea().divide(1e6);
+var terrainStack = ee.Image('MERIT/Hydro/v1_0_1').select('hnd')
+  .unmask(0).rename('HAND')
+  .addBands(ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).rename('slope'));
+
+
+/* ==================================================================
+ * 1. MONTH-MATCHED BASELINE
+ * ================================================================== */
+
+// MonthlyRecurrence: one image per calendar month. `monthly_recurrence`
+// is the percentage of years in which water was detected in that month,
+// among years with valid observations.
+var juneRecurrence = ee.ImageCollection('JRC/GSW1_4/MonthlyRecurrence')
+  .filter(ee.Filter.eq('month', EVENT_MONTH))
+  .first()
+  .select('monthly_recurrence');
+
+// Same masking trap as `occurrence`: undefined outside the GSW maximum
+// extent, so unmask(0) before thresholding or interior land reads as
+// null and silently drops out of the AND.
+var normalJuneWater = juneRecurrence.unmask(0)
+  .gte(NORMAL_JUNE_RECURRENCE)
+  .rename('normal_june_water');
+
+// Annual-occurrence versions retained purely for comparison.
+var occurrence = ee.Image('JRC/GSW1_4/GlobalSurfaceWater').select('occurrence');
+var permanent50 = occurrence.unmask(0).gte(50);
+var permanent80 = occurrence.unmask(0).gte(80);
+
+print('=== BASELINE COMPARISON (km2) ===');
+print('What each convention calls "not flood":',
+  areaImage.updateMask(normalJuneWater).rename('normal_june_r50')
+    .addBands(areaImage.updateMask(
+      juneRecurrence.unmask(0).gte(25)).rename('normal_june_r25'))
+    .addBands(areaImage.updateMask(
+      juneRecurrence.unmask(0).gte(75)).rename('normal_june_r75'))
+    .addBands(areaImage.updateMask(permanent50).rename('annual_occ50'))
+    .addBands(areaImage.updateMask(permanent80).rename('annual_occ80'))
+    .reduceRegion({reducer: ee.Reducer.sum(), geometry: floodAoi,
+      scale: STATS_SCALE, maxPixels: 1e10, tileScale: 8}));
+
+// How many valid June observations does JRC actually have here?
+var juneObs = ee.ImageCollection('JRC/GSW1_4/MonthlyHistory')
+  .filter(ee.Filter.calendarRange(6, 6, 'month'))
+  .map(function(img) { return img.select('water').gt(0); })  // 0 = no data
+  .sum().rename('n_june_obs');
+
+print('Valid June observations per pixel, 1984-2021:',
+  juneObs.reduceRegion({
+    reducer: ee.Reducer.percentile([5, 25, 50, 75, 95]),
+    geometry: floodAoi, scale: 200, maxPixels: 1e10, tileScale: 8}));
+
+Map.addLayer(juneObs, {min: 0, max: 37, palette: ['red','yellow','green']},
+  'June observation count');
+
+/* ==================================================================
+ * 2. COMPOSITES  (identical recipe to Script A)
+ * ================================================================== */
+
+function getS1(aoi, start, end, pass, orbit) {
+  var s1 = ee.ImageCollection('COPERNICUS/S1_GRD')
+    .filterBounds(aoi).filterDate(start, end)
+    .filter(ee.Filter.eq('instrumentMode', 'IW'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+    .select(['VV', 'VH']);
+  if (pass)  { s1 = s1.filter(ee.Filter.eq('orbitProperties_pass', pass)); }
+  if (orbit) { s1 = s1.filter(ee.Filter.eq('relativeOrbitNumber_start', orbit)); }
+  return s1;
+}
+
+function makeS1Image(aoi, start, end, pass, orbit) {
+  var s1 = getS1(aoi, start, end, pass, orbit);
+  var placeholder = ee.Image.constant([NO_DATA_SENTINEL, NO_DATA_SENTINEL])
+    .rename(['VV', 'VH']).toFloat();
+  var median = ee.Image(ee.Algorithms.If(s1.size().gt(0), s1.median(), placeholder))
+    .clip(aoi);
+
+  var vv = median.select('VV').rename('VV');
+  var vh = median.select('VH').rename('VH');
+
+  if (APPLY_SPECKLE_FILTER) {
+    var sk = ee.Kernel.circle({radius: SPECKLE_RADIUS_M, units: 'meters'});
+    vv = vv.focal_median({kernel: sk}).rename('VV');
+    vh = vh.focal_median({kernel: sk}).rename('VH');
+  }
+
+  var tk = ee.Kernel.circle({radius: 30, units: 'meters'});
+  var stack = vv.addBands(vh)
+    .addBands(vv.divide(vh).rename('VV_VH_ratio'))
+    .addBands(vv.reduceNeighborhood({reducer: ee.Reducer.stdDev(), kernel: tk})
+                .rename('VV_texture'))
+    .addBands(vh.reduceNeighborhood({reducer: ee.Reducer.stdDev(), kernel: tk})
+                .rename('VH_texture'))
+    .addBands(vv.subtract(vh).rename('VV_minus_VH'));
+
+  if (USE_TERRAIN_FEATURES) { stack = stack.addBands(terrainStack.clip(aoi)); }
+  return stack.select(bands);
+}
+
+var classifierProb = ee.Classifier.smileRandomForest({
+  numberOfTrees: 200, seed: 42
+}).train({
+  features: ee.FeatureCollection(SAMPLE_ASSET)
+    .filter(ee.Filter.neq('source', 'georgian'))
+    .randomColumn('random', 99).filter(ee.Filter.lt('random', 0.7)),
+  classProperty: 'class',
+  inputProperties: bands
+}).setOutputMode('PROBABILITY');
+
+var preImage    = makeS1Image(floodAoi, preStart, preEnd, USE_PASS, USE_ORBIT);
+var duringImage = makeS1Image(floodAoi, duringStart, duringEnd, USE_PASS, USE_ORBIT);
+
+var dVV = duringImage.select('VV').subtract(preImage.select('VV'));
+var validMask = duringImage.select('VV').mask().and(preImage.select('VV').mask());
+
+
+/* ==================================================================
+ * 3. FLOOD — MONTH-MATCHED DEFINITION
+ * ==================================================================
+ *   flood =  VV dropped >= 4 dB
+ *        AND NOT normally water in June
+ *        AND NOT already water before the event
+ *        AND slope < 5 deg
+ * ================================================================== */
+
+var preWaterRF = preImage.classify(classifierProb).gte(EXCLUDE_PRE_WATER_P);
+var slopeMask  = ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).lt(MAX_SLOPE_DEG);
+
+var floodBase = dVV.lte(-FLOOD_VV_DROP_DB)
+  .and(preWaterRF.not())
+  .and(slopeMask);
+
+var floodMonthly = floodBase.and(normalJuneWater.not())
+  .updateMask(validMask).rename('flood');
+
+var floodFinal = floodMonthly.selfMask()
+  .connectedPixelCount(25, true)
+  .gte(MIN_FLOOD_PIXELS)
+  .unmask(0)
+  .updateMask(validMask)
+  .rename('flood')
+  .uint8();
+
+// Old annual-occurrence versions, for the comparison table.
+var floodOcc50 = floodBase.and(permanent50.not()).updateMask(validMask);
+var floodOcc80 = floodBase.and(permanent80.not()).updateMask(validMask);
+
+print('=== FLOOD EXTENT BY BASELINE CONVENTION (km2) ===');
+print('Results:',
+  areaImage.updateMask(validMask).rename('imaged_area')
+    .addBands(areaImage.updateMask(floodMonthly.eq(1)).rename('flood_june_r50'))
+    .addBands(areaImage.updateMask(floodFinal.eq(1)).rename('flood_june_r50_filtered'))
+    .addBands(areaImage.updateMask(floodOcc50.eq(1)).rename('flood_annual_occ50'))
+    .addBands(areaImage.updateMask(floodOcc80.eq(1)).rename('flood_annual_occ80'))
+    .reduceRegion({reducer: ee.Reducer.sum(), geometry: floodAoi,
+      scale: STATS_SCALE, maxPixels: 1e10, tileScale: 8}));
+
+
+/* ==================================================================
+ * 4. SENSITIVITY OF THE MONTH-MATCHED CUTOFF
+ * ==================================================================
+ * If flood extent is stable across recurrence 25/50/75, the choice of
+ * cutoff no longer drives the answer — which is the whole point of
+ * moving to a month-matched baseline.
+ * ================================================================== */
+
+print('Sensitivity to June-recurrence cutoff (km2):',
+  areaImage.updateMask(floodBase
+    .and(juneRecurrence.unmask(0).gte(25).not()).updateMask(validMask))
+    .rename('cutoff_r25')
+  .addBands(areaImage.updateMask(floodBase
+    .and(juneRecurrence.unmask(0).gte(50).not()).updateMask(validMask))
+    .rename('cutoff_r50'))
+  .addBands(areaImage.updateMask(floodBase
+    .and(juneRecurrence.unmask(0).gte(75).not()).updateMask(validMask))
+    .rename('cutoff_r75'))
+  .reduceRegion({reducer: ee.Reducer.sum(), geometry: floodAoi,
+    scale: STATS_SCALE, maxPixels: 1e10, tileScale: 8}));
+
+
+Export.image.toDrive({
+  image: floodFinal,
+  description: 'S1_flood_monthmatched_orbit77_10m',
+  folder: 'GEE_flood_exports',
+  region: floodAoi, scale: 10, crs: 'EPSG:4326', maxPixels: 1e13,
+  formatOptions: {cloudOptimized: true, noData: 255}
+});
