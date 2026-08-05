@@ -1,0 +1,224 @@
+/**********************************************************************
+ * B3 — COVERAGE AUDIT + CHANGE-PRIMARY FLOOD MAP
+ * ------------------------------------------------------------------
+ * Two fixes to the same script.
+ *
+ * FIX 1 — COVERAGE. The orbit-150 composite appears to cover only
+ * ~28% of the AOI, which silently capped every area figure. Part 1
+ * measures valid-pixel fraction for each orbit and pass combination
+ * so a genuinely covering composite can be chosen.
+ *
+ * FIX 2 — DETECTION LOGIC INVERTED. Currently the classifier finds
+ * water and the VV drop vetoes. Over vegetated floodplain that is
+ * backwards: only 88 km2 of the imaged area is open water (VV<-18)
+ * while 85% lost 4+ dB. So change detection should FIND the flood and
+ * the classifier plus JRC should EXCLUDE permanent water. This is
+ * what operational products such as UNOSAT's are built on.
+ **********************************************************************/
+
+var SAMPLE_ASSET = 'users/vsmolianova/s1_water_samples_v5';  // fix path if needed
+
+var floodAoi = ee.Geometry.Rectangle([91.00, 24.40, 92.20, 25.20]);
+var preStart    = '2022-03-01';
+var preEnd      = '2022-04-20';
+
+// UNOSAT used 18 AND 21 June. Widening slightly to catch both.
+var duringStart = '2022-06-17';
+var duringEnd   = '2022-06-24';
+
+var USE_TERRAIN_FEATURES = true;
+var APPLY_SPECKLE_FILTER = true;
+var SPECKLE_RADIUS_M     = 30;
+var NO_DATA_SENTINEL     = -999;
+var STATS_SCALE          = 200;
+
+// ---- Change-primary parameters ----
+var FLOOD_VV_DROP_DB      = 4.0;   // from the ladder: 85% of imaged area
+var PERM_OCC_THRESHOLD    = 50;    // stricter than 80 for a wet floodplain
+var EXCLUDE_PRE_WATER_P   = 0.50;  // RF probability defining pre-existing water
+var MAX_SLOPE_DEG         = 5;
+var MIN_FLOOD_PIXELS      = 8;
+
+var bands = ['VV', 'VH', 'VV_VH_ratio', 'VV_texture', 'VH_texture', 'VV_minus_VH'];
+if (USE_TERRAIN_FEATURES) { bands = bands.concat(['HAND', 'slope']); }
+
+var occurrence = ee.Image('JRC/GSW1_4/GlobalSurfaceWater').select('occurrence');
+var terrainStack = ee.Image('MERIT/Hydro/v1_0_1').select('hnd')
+  .unmask(0).rename('HAND')
+  .addBands(ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).rename('slope'));
+
+var areaImage = ee.Image.pixelArea().divide(1e6);
+var aoiArea = floodAoi.area({maxError: 100}).divide(1e6);
+
+
+function getS1(aoi, start, end, pass, orbit) {
+  var s1 = ee.ImageCollection('COPERNICUS/S1_GRD')
+    .filterBounds(aoi).filterDate(start, end)
+    .filter(ee.Filter.eq('instrumentMode', 'IW'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+    .select(['VV', 'VH']);
+  if (pass)  { s1 = s1.filter(ee.Filter.eq('orbitProperties_pass', pass)); }
+  if (orbit) { s1 = s1.filter(ee.Filter.eq('relativeOrbitNumber_start', orbit)); }
+  return s1;
+}
+
+
+/* ==================================================================
+ * PART 1 — COVERAGE AUDIT
+ * ==================================================================
+ * Fraction of the AOI with valid data. 1.0 is full coverage. The
+ * current run is expected to show ~0.28 for orbit 150 alone.
+ * ================================================================== */
+
+print('AOI area (km2):', aoiArea);
+
+function coverage(label, pass, orbit, start, end) {
+  var col = getS1(floodAoi, start, end, pass, orbit);
+  print(label + ' | scenes:', col.size());
+  print(label + ' | valid fraction:',
+    ee.Image(ee.Algorithms.If(col.size().gt(0),
+        col.median().select('VV').mask(),
+        ee.Image(0)))
+      .clip(floodAoi)
+      .reduceRegion({reducer: ee.Reducer.mean(), geometry: floodAoi,
+        scale: 500, maxPixels: 1e9, tileScale: 8}));
+}
+
+print('=== DURING-WINDOW COVERAGE ===');
+coverage('DESC orbit 150', 'DESCENDING', 150, duringStart, duringEnd);
+coverage('DESC orbit 77',  'DESCENDING', 77,  duringStart, duringEnd);
+coverage('DESC all orbits','DESCENDING', null, duringStart, duringEnd);
+coverage('ASC all orbits', 'ASCENDING',  null, duringStart, duringEnd);
+coverage('ALL passes',      null,        null, duringStart, duringEnd);
+
+print('=== PRE-WINDOW COVERAGE ===');
+coverage('PRE DESC 150',   'DESCENDING', 150, preStart, preEnd);
+coverage('PRE DESC 77',    'DESCENDING', 77,  preStart, preEnd);
+coverage('PRE DESC all',   'DESCENDING', null, preStart, preEnd);
+
+
+/* ==================================================================
+ * PART 2 — CHANGE-PRIMARY FLOOD MAP
+ * ==================================================================
+ * Set these from Part 1's output, then re-run. Use the combination
+ * with the highest valid fraction in BOTH windows. If a single orbit
+ * cannot cover the AOI, use all descending orbits and accept the
+ * incidence-angle mixing — partial coverage is the worse error, since
+ * uncovered ground reads as absent flood rather than as no data.
+ * ================================================================== */
+
+// Orbit 77 alone covers 99.9% of the AOI from a single 18 June frame,
+// inside UNOSAT's own 18-21 June window. Orbit 150 covers only 35%, so
+// mixing them gave a map with a spatially varying acquisition date.
+var USE_PASS  = 'DESCENDING';
+var USE_ORBIT = 77;
+
+function makeS1Image(aoi, start, end, pass, orbit) {
+  var s1 = getS1(aoi, start, end, pass, orbit);
+  var placeholder = ee.Image.constant([NO_DATA_SENTINEL, NO_DATA_SENTINEL])
+    .rename(['VV', 'VH']).toFloat();
+  var median = ee.Image(ee.Algorithms.If(s1.size().gt(0), s1.median(), placeholder))
+    .clip(aoi);
+
+  var vv = median.select('VV').rename('VV');
+  var vh = median.select('VH').rename('VH');
+
+  if (APPLY_SPECKLE_FILTER) {
+    var sk = ee.Kernel.circle({radius: SPECKLE_RADIUS_M, units: 'meters'});
+    vv = vv.focal_median({kernel: sk}).rename('VV');
+    vh = vh.focal_median({kernel: sk}).rename('VH');
+  }
+
+  var tk = ee.Kernel.circle({radius: 30, units: 'meters'});
+  var stack = vv.addBands(vh)
+    .addBands(vv.divide(vh).rename('VV_VH_ratio'))
+    .addBands(vv.reduceNeighborhood({reducer: ee.Reducer.stdDev(), kernel: tk})
+                .rename('VV_texture'))
+    .addBands(vh.reduceNeighborhood({reducer: ee.Reducer.stdDev(), kernel: tk})
+                .rename('VH_texture'))
+    .addBands(vv.subtract(vh).rename('VV_minus_VH'));
+
+  if (USE_TERRAIN_FEATURES) { stack = stack.addBands(terrainStack.clip(aoi)); }
+  return stack.select(bands);
+}
+
+var classifierProb = ee.Classifier.smileRandomForest({
+  numberOfTrees: 200, seed: 42
+}).train({
+  features: ee.FeatureCollection(SAMPLE_ASSET)
+    .filter(ee.Filter.neq('source', 'georgian'))
+    .randomColumn('random', 99).filter(ee.Filter.lt('random', 0.7)),
+  classProperty: 'class',
+  inputProperties: bands
+}).setOutputMode('PROBABILITY');
+
+var preImage    = makeS1Image(floodAoi, preStart, preEnd, USE_PASS, USE_ORBIT);
+var duringImage = makeS1Image(floodAoi, duringStart, duringEnd, USE_PASS, USE_ORBIT);
+
+var dVV = duringImage.select('VV').subtract(preImage.select('VV'));
+
+// The valid-data mask. Anything outside it is NO DATA, not dry land,
+// and must be reported separately rather than folded into the map.
+var validMask = duringImage.select('VV').mask()
+  .and(preImage.select('VV').mask());
+
+var permanentWater   = occurrence.gte(PERM_OCC_THRESHOLD).unmask(0);
+var permanentWater80 = occurrence.gte(80).unmask(0);
+var preWaterRF     = preImage.classify(classifierProb).gte(EXCLUDE_PRE_WATER_P);
+var slopeMask      = ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).lt(MAX_SLOPE_DEG);
+
+// --- the inverted definition ---
+//   flood = significant backscatter DROP
+//           AND not permanent JRC water
+//           AND not already water before the event
+//           AND plausible terrain
+var floodBase = dVV.lte(-FLOOD_VV_DROP_DB)
+  .and(preWaterRF.not())
+  .and(slopeMask);
+
+var floodChange = floodBase.and(permanentWater.eq(0))
+  .updateMask(validMask).rename('flood');
+
+// Same map under the looser permanent-water convention, for reporting
+// both. In haor country the choice of threshold moves the answer by
+// hundreds of km2, so the number is meaningless without it stated.
+var floodChange80 = floodBase.and(permanentWater80.eq(0))
+  .updateMask(validMask).rename('flood80');
+  
+print('Change threshold sensitivity, orbit 77 (km2):',
+  areaImage.updateMask(dVV.lte(-2).and(permanentWater.eq(0))).rename('d2')
+    .addBands(areaImage.updateMask(dVV.lte(-3).and(permanentWater.eq(0))).rename('d3'))
+    .addBands(areaImage.updateMask(dVV.lte(-4).and(permanentWater.eq(0))).rename('d4'))
+    .addBands(areaImage.updateMask(dVV.lte(-5).and(permanentWater.eq(0))).rename('d5'))
+    .addBands(areaImage.updateMask(dVV.lte(-6).and(permanentWater.eq(0))).rename('d6'))
+    .reduceRegion({reducer: ee.Reducer.sum(), geometry: floodAoi,
+      scale: STATS_SCALE, maxPixels: 1e10, tileScale: 8}));
+
+var floodFinal = floodChange.selfMask()
+  .connectedPixelCount(25, true)
+  .gte(MIN_FLOOD_PIXELS)
+  .unmask(0)
+  .updateMask(validMask)
+  .rename('flood')
+  .uint8();
+
+print('=== CHANGE-PRIMARY RESULTS ===');
+print('Valid (imaged) area km2:',
+  areaImage.updateMask(validMask).rename('valid')
+    .addBands(areaImage.updateMask(floodChange.eq(1)).rename('flood_change'))
+    .addBands(areaImage.updateMask(floodFinal.eq(1)).rename('flood_final'))
+    .addBands(areaImage.updateMask(floodChange80.eq(1)).rename('flood_occ80'))
+    .addBands(areaImage.updateMask(permanentWater.eq(1)).rename('permanent_occ50'))
+    .addBands(areaImage.updateMask(permanentWater80.eq(1)).rename('permanent_occ80'))
+    .reduceRegion({reducer: ee.Reducer.sum(), geometry: floodAoi,
+      scale: STATS_SCALE, maxPixels: 1e10, tileScale: 8}));
+// Report flood as a percentage of VALID area, never of AOI area.
+
+Export.image.toDrive({
+  image: floodFinal,
+  description: 'S1_flood_change_primary_orbit77_10m',
+  folder: 'GEE_flood_exports',
+  region: floodAoi, scale: 10, crs: 'EPSG:4326', maxPixels: 1e13,
+  formatOptions: {cloudOptimized: true, noData: 255}
+});
