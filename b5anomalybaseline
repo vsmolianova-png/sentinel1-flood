@@ -1,43 +1,47 @@
 /**********************************************************************
- * B4 — MONTH-MATCHED BASELINE
+ * B5 — SENTINEL-1 NORMAL-JUNE BASELINE
  * ------------------------------------------------------------------
- * Replaces the annual JRC occurrence threshold with JRC MONTHLY
- * RECURRENCE for the event month.
+ * Replaces both the March 2022 pre-event composite and the JRC monthly
+ * baseline with a radar-derived "typical June" built from 2016-2021.
  *
- * Why this matters here. Annual `occurrence` asks "what fraction of
- * all observations, across all months and 37 years, saw water?" Over
- * a haor floodplain that is close to meaningless: a pixel flooded
- * every single monsoon and dry every single winter lands near 40%,
- * indistinguishable from a pixel that is genuinely marginal. The
- * choice of cutoff then swings our flood figure from 3,753 to 5,831
- * km2 — a 55% swing, and by far the dominant uncertainty in the
- * analysis.
+ * WHY. Two problems with what came before:
  *
- * MonthlyRecurrence asks the correct question: in how many years was
- * this pixel water IN JUNE? A pixel that floods every June is normal
- * seasonal wetland and should be excluded. A pixel that is dry in most
- * Junes but wet in June 2022 is flood. This is defensible in a way
- * that any annual threshold is not.
+ * 1. JRC MonthlyRecurrence is too thin here. Median 6 valid June
+ *    observations per pixel across 1984-2021, 5th percentile 2.2. At
+ *    n=6 the estimator is quantised to 1/6 steps and a true 50% pixel
+ *    has a 95% CI of roughly 10-90%. The r25/r50/r75 spread was
+ *    sampling noise, not landscape ambiguity. Valid Landsat obs in
+ *    monsoon Bangladesh are also clear-sky days, which biases the
+ *    baseline dry.
  *
- * Everything else is carried over from B3 unchanged.
+ * 2. Comparing June 2022 against MARCH 2022 conflates flood with
+ *    normal seasonal change — rice transplanting, rising rivers,
+ *    wetting soil. Part of the observed 4 dB drop is simply monsoon
+ *    onset, not disaster.
+ *
+ * Comparing June 2022 against typical June isolates the ANOMALY:
+ * same month, same orbit, same incidence angle, same phenological
+ * stage, no cloud sensitivity. This is the physically correct
+ * reference for "how unusual was this?"
  **********************************************************************/
 
 var SAMPLE_ASSET = 'users/vsmolianova/s1_water_samples_v5';   // fix if needed
 
 var floodAoi = ee.Geometry.Rectangle([91.00, 24.40, 92.20, 25.20]);
-var preStart    = '2022-03-01';
-var preEnd      = '2022-04-20';
-var duringStart = '2022-06-17';
-var duringEnd   = '2022-06-24';
 
 var USE_PASS  = 'DESCENDING';
-var USE_ORBIT = 77;            // 99.9% coverage in both windows
+var USE_ORBIT = 77;
 
-var EVENT_MONTH = 6;           // June
+// Event scene
+var eventStart = '2022-06-17';
+var eventEnd   = '2022-06-24';
 
-// A pixel that is water in this fraction of Junes is NORMAL seasonal
-// water, not flood. 50 = water in at least half of observed Junes.
-var NORMAL_JUNE_RECURRENCE = 50;
+// Baseline: same calendar window, previous years. S-1B failed Dec 2021,
+// so 2022 onward is 1A only; the baseline years are unaffected.
+var BASELINE_YEARS = [2016, 2017, 2018, 2019, 2020, 2021];
+var BASELINE_MONTH_START = 6;   // June
+var BASELINE_DAY_START   = 10;
+var BASELINE_DAY_END     = 30;
 
 var USE_TERRAIN_FEATURES = true;
 var APPLY_SPECKLE_FILTER = true;
@@ -45,7 +49,7 @@ var SPECKLE_RADIUS_M     = 30;
 var NO_DATA_SENTINEL     = -999;
 var STATS_SCALE          = 200;
 
-var FLOOD_VV_DROP_DB    = 4.0;
+var ANOMALY_DROP_DB     = 3.0;   // vs typical June, not vs March
 var EXCLUDE_PRE_WATER_P = 0.50;
 var MAX_SLOPE_DEG       = 5;
 var MIN_FLOOD_PIXELS    = 8;
@@ -59,47 +63,6 @@ var terrainStack = ee.Image('MERIT/Hydro/v1_0_1').select('hnd')
   .addBands(ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).rename('slope'));
 
 
-/* ==================================================================
- * 1. MONTH-MATCHED BASELINE
- * ================================================================== */
-
-// MonthlyRecurrence: one image per calendar month. `monthly_recurrence`
-// is the percentage of years in which water was detected in that month,
-// among years with valid observations.
-var juneRecurrence = ee.ImageCollection('JRC/GSW1_4/MonthlyRecurrence')
-  .filter(ee.Filter.eq('month', EVENT_MONTH))
-  .first()
-  .select('monthly_recurrence');
-
-// Same masking trap as `occurrence`: undefined outside the GSW maximum
-// extent, so unmask(0) before thresholding or interior land reads as
-// null and silently drops out of the AND.
-var normalJuneWater = juneRecurrence.unmask(0)
-  .gte(NORMAL_JUNE_RECURRENCE)
-  .rename('normal_june_water');
-
-// Annual-occurrence versions retained purely for comparison.
-var occurrence = ee.Image('JRC/GSW1_4/GlobalSurfaceWater').select('occurrence');
-var permanent50 = occurrence.unmask(0).gte(50);
-var permanent80 = occurrence.unmask(0).gte(80);
-
-print('=== BASELINE COMPARISON (km2) ===');
-print('What each convention calls "not flood":',
-  areaImage.updateMask(normalJuneWater).rename('normal_june_r50')
-    .addBands(areaImage.updateMask(
-      juneRecurrence.unmask(0).gte(25)).rename('normal_june_r25'))
-    .addBands(areaImage.updateMask(
-      juneRecurrence.unmask(0).gte(75)).rename('normal_june_r75'))
-    .addBands(areaImage.updateMask(permanent50).rename('annual_occ50'))
-    .addBands(areaImage.updateMask(permanent80).rename('annual_occ80'))
-    .reduceRegion({reducer: ee.Reducer.sum(), geometry: floodAoi,
-      scale: STATS_SCALE, maxPixels: 1e10, tileScale: 8}));
-
-
-/* ==================================================================
- * 2. COMPOSITES  (identical recipe to Script A)
- * ================================================================== */
-
 function getS1(aoi, start, end, pass, orbit) {
   var s1 = ee.ImageCollection('COPERNICUS/S1_GRD')
     .filterBounds(aoi).filterDate(start, end)
@@ -112,15 +75,52 @@ function getS1(aoi, start, end, pass, orbit) {
   return s1;
 }
 
-function makeS1Image(aoi, start, end, pass, orbit) {
-  var s1 = getS1(aoi, start, end, pass, orbit);
-  var placeholder = ee.Image.constant([NO_DATA_SENTINEL, NO_DATA_SENTINEL])
-    .rename(['VV', 'VH']).toFloat();
-  var median = ee.Image(ee.Algorithms.If(s1.size().gt(0), s1.median(), placeholder))
-    .clip(aoi);
 
-  var vv = median.select('VV').rename('VV');
-  var vh = median.select('VH').rename('VH');
+/* ==================================================================
+ * 1. PER-YEAR JUNE AUDIT
+ * ==================================================================
+ * Scene count and coverage for each baseline year. A year with zero
+ * scenes or partial coverage contributes nothing useful and should be
+ * dropped from BASELINE_YEARS.
+ *
+ * Also print each year's mean VV. Bangladesh had significant monsoon
+ * flooding in several of these years — 2017, 2019 and 2020 are all
+ * candidates. A year that is itself anomalously wet will pull the
+ * baseline down and shrink the 2022 anomaly. The median across years
+ * is fairly robust to one or two such years, but you should SEE them
+ * before trusting the composite.
+ * ================================================================== */
+
+print('=== PER-YEAR JUNE AUDIT (orbit ' + USE_ORBIT + ') ===');
+
+for (var y = 0; y < BASELINE_YEARS.length; y++) {
+  var yr = BASELINE_YEARS[y];
+  var s = ee.Date.fromYMD(yr, BASELINE_MONTH_START, BASELINE_DAY_START);
+  var e = ee.Date.fromYMD(yr, BASELINE_MONTH_START, BASELINE_DAY_END);
+  var col = getS1(floodAoi, s, e, USE_PASS, USE_ORBIT);
+
+  print(yr + ' | scenes:', col.size());
+  print(yr + ' | coverage & mean VV:',
+    ee.Image(ee.Algorithms.If(col.size().gt(0),
+        col.median().select('VV'),
+        ee.Image.constant(NO_DATA_SENTINEL).rename('VV')))
+      .clip(floodAoi)
+      .reduceRegion({reducer: ee.Reducer.mean(), geometry: floodAoi,
+        scale: 500, maxPixels: 1e9, tileScale: 8}));
+}
+
+
+/* ==================================================================
+ * 2. COMPOSITES
+ * ==================================================================
+ * Baseline is the median across all baseline-year June scenes pooled.
+ * Median rather than mean so a single anomalously wet year cannot
+ * dominate.
+ * ================================================================== */
+
+function makeStack(vvIn, vhIn, aoi) {
+  var vv = vvIn.rename('VV');
+  var vh = vhIn.rename('VH');
 
   if (APPLY_SPECKLE_FILTER) {
     var sk = ee.Kernel.circle({radius: SPECKLE_RADIUS_M, units: 'meters'});
@@ -141,6 +141,45 @@ function makeS1Image(aoi, start, end, pass, orbit) {
   return stack.select(bands);
 }
 
+// Pool every baseline-year June scene into one collection.
+var baselineCol = ee.ImageCollection([]);
+for (var b = 0; b < BASELINE_YEARS.length; b++) {
+  var byr = BASELINE_YEARS[b];
+  baselineCol = baselineCol.merge(getS1(
+    floodAoi,
+    ee.Date.fromYMD(byr, BASELINE_MONTH_START, BASELINE_DAY_START),
+    ee.Date.fromYMD(byr, BASELINE_MONTH_START, BASELINE_DAY_END),
+    USE_PASS, USE_ORBIT));
+}
+
+print('Baseline total scenes pooled:', baselineCol.size());
+
+var baselineMedian = baselineCol.median().clip(floodAoi);
+var baseImage = makeStack(baselineMedian.select('VV'),
+                          baselineMedian.select('VH'), floodAoi);
+
+var eventCol = getS1(floodAoi, eventStart, eventEnd, USE_PASS, USE_ORBIT);
+print('Event scenes:', eventCol.size());
+var eventMedian = eventCol.median().clip(floodAoi);
+var eventImage = makeStack(eventMedian.select('VV'),
+                           eventMedian.select('VH'), floodAoi);
+
+// Interannual spread in the baseline. Where this is large, the pixel is
+// naturally variable in June and a fixed anomaly threshold is weak
+// evidence there.
+var baselineStdDev = baselineCol.reduce(ee.Reducer.stdDev())
+  .select('VV_stdDev').clip(floodAoi);
+
+
+/* ==================================================================
+ * 3. ANOMALY
+ * ================================================================== */
+
+var dVV_anomaly = eventImage.select('VV').subtract(baseImage.select('VV'));
+
+var validMask = eventImage.select('VV').mask()
+  .and(baseImage.select('VV').mask());
+
 var classifierProb = ee.Classifier.smileRandomForest({
   numberOfTrees: 200, seed: 42
 }).train({
@@ -151,33 +190,21 @@ var classifierProb = ee.Classifier.smileRandomForest({
   inputProperties: bands
 }).setOutputMode('PROBABILITY');
 
-var preImage    = makeS1Image(floodAoi, preStart, preEnd, USE_PASS, USE_ORBIT);
-var duringImage = makeS1Image(floodAoi, duringStart, duringEnd, USE_PASS, USE_ORBIT);
+// Water that is normally present in June, detected by the classifier on
+// the baseline composite itself. Radar-derived, so no cloud bias and no
+// thin-sample problem — this is what MonthlyRecurrence was trying to be.
+var normalJuneWater = baseImage.classify(classifierProb)
+  .gte(EXCLUDE_PRE_WATER_P);
 
-var dVV = duringImage.select('VV').subtract(preImage.select('VV'));
-var validMask = duringImage.select('VV').mask().and(preImage.select('VV').mask());
+var slopeMask = ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).lt(MAX_SLOPE_DEG);
 
+var anomalyFlood = dVV_anomaly.lte(-ANOMALY_DROP_DB)
+  .and(normalJuneWater.not())
+  .and(slopeMask)
+  .updateMask(validMask)
+  .rename('flood');
 
-/* ==================================================================
- * 3. FLOOD — MONTH-MATCHED DEFINITION
- * ==================================================================
- *   flood =  VV dropped >= 4 dB
- *        AND NOT normally water in June
- *        AND NOT already water before the event
- *        AND slope < 5 deg
- * ================================================================== */
-
-var preWaterRF = preImage.classify(classifierProb).gte(EXCLUDE_PRE_WATER_P);
-var slopeMask  = ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).lt(MAX_SLOPE_DEG);
-
-var floodBase = dVV.lte(-FLOOD_VV_DROP_DB)
-  .and(preWaterRF.not())
-  .and(slopeMask);
-
-var floodMonthly = floodBase.and(normalJuneWater.not())
-  .updateMask(validMask).rename('flood');
-
-var floodFinal = floodMonthly.selfMask()
+var anomalyFinal = anomalyFlood.selfMask()
   .connectedPixelCount(25, true)
   .gte(MIN_FLOOD_PIXELS)
   .unmask(0)
@@ -185,46 +212,38 @@ var floodFinal = floodMonthly.selfMask()
   .rename('flood')
   .uint8();
 
-// Old annual-occurrence versions, for the comparison table.
-var floodOcc50 = floodBase.and(permanent50.not()).updateMask(validMask);
-var floodOcc80 = floodBase.and(permanent80.not()).updateMask(validMask);
-
-print('=== FLOOD EXTENT BY BASELINE CONVENTION (km2) ===');
+print('=== ANOMALY vs TYPICAL JUNE (km2) ===');
 print('Results:',
   areaImage.updateMask(validMask).rename('imaged_area')
-    .addBands(areaImage.updateMask(floodMonthly.eq(1)).rename('flood_june_r50'))
-    .addBands(areaImage.updateMask(floodFinal.eq(1)).rename('flood_june_r50_filtered'))
-    .addBands(areaImage.updateMask(floodOcc50.eq(1)).rename('flood_annual_occ50'))
-    .addBands(areaImage.updateMask(floodOcc80.eq(1)).rename('flood_annual_occ80'))
+    .addBands(areaImage.updateMask(normalJuneWater).rename('normal_june_water_S1'))
+    .addBands(areaImage.updateMask(anomalyFlood.eq(1)).rename('anomaly_flood'))
+    .addBands(areaImage.updateMask(anomalyFinal.eq(1)).rename('anomaly_final'))
     .reduceRegion({reducer: ee.Reducer.sum(), geometry: floodAoi,
       scale: STATS_SCALE, maxPixels: 1e10, tileScale: 8}));
 
+print('Mean VV: typical June vs June 2022 (dB):',
+  baseImage.select('VV').rename('typical_june')
+    .addBands(eventImage.select('VV').rename('june_2022'))
+    .addBands(baselineStdDev.rename('baseline_interannual_sd'))
+    .reduceRegion({reducer: ee.Reducer.mean(), geometry: floodAoi,
+      scale: STATS_SCALE, maxPixels: 1e10, tileScale: 8}));
 
-/* ==================================================================
- * 4. SENSITIVITY OF THE MONTH-MATCHED CUTOFF
- * ==================================================================
- * If flood extent is stable across recurrence 25/50/75, the choice of
- * cutoff no longer drives the answer — which is the whole point of
- * moving to a month-matched baseline.
- * ================================================================== */
-
-print('Sensitivity to June-recurrence cutoff (km2):',
-  areaImage.updateMask(floodBase
-    .and(juneRecurrence.unmask(0).gte(25).not()).updateMask(validMask))
-    .rename('cutoff_r25')
-  .addBands(areaImage.updateMask(floodBase
-    .and(juneRecurrence.unmask(0).gte(50).not()).updateMask(validMask))
-    .rename('cutoff_r50'))
-  .addBands(areaImage.updateMask(floodBase
-    .and(juneRecurrence.unmask(0).gte(75).not()).updateMask(validMask))
-    .rename('cutoff_r75'))
+print('Anomaly threshold sensitivity (km2):',
+  areaImage.updateMask(dVV_anomaly.lte(-2).and(normalJuneWater.not())
+    .updateMask(validMask)).rename('drop2')
+  .addBands(areaImage.updateMask(dVV_anomaly.lte(-3).and(normalJuneWater.not())
+    .updateMask(validMask)).rename('drop3'))
+  .addBands(areaImage.updateMask(dVV_anomaly.lte(-4).and(normalJuneWater.not())
+    .updateMask(validMask)).rename('drop4'))
+  .addBands(areaImage.updateMask(dVV_anomaly.lte(-5).and(normalJuneWater.not())
+    .updateMask(validMask)).rename('drop5'))
   .reduceRegion({reducer: ee.Reducer.sum(), geometry: floodAoi,
     scale: STATS_SCALE, maxPixels: 1e10, tileScale: 8}));
 
 
 Export.image.toDrive({
-  image: floodFinal,
-  description: 'S1_flood_monthmatched_orbit77_10m',
+  image: anomalyFinal,
+  description: 'S1_flood_anomaly_vs_typical_june_10m',
   folder: 'GEE_flood_exports',
   region: floodAoi, scale: 10, crs: 'EPSG:4326', maxPixels: 1e13,
   formatOptions: {cloudOptimized: true, noData: 255}
