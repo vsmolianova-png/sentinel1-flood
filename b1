@@ -131,3 +131,46 @@ Export.classifier.toAsset({
   assetId: 'users/vsmolianova/s1_water_RF_v5'
 });
 */
+
+// ---- ABSTRACT NUMBERS (end of B1) ----
+var SELECTED_THRESHOLD = 0.50;   // <-- set from the sweep
+
+var pct = function(x) { return ee.Number(x).multiply(100).format('%.1f'); };
+var k3  = function(x) { return ee.Number(x).format('%.3f'); };
+
+var gbProducer = georgianMatrix.producersAccuracy();   // [[land],[water]]
+var gbUser     = georgianMatrix.consumersAccuracy();   // [[land, water]]
+
+var imp    = ee.Dictionary(ee.Dictionary(classifierRaw.explain()).get('importance'));
+var total  = ee.Number(imp.values().reduce(ee.Reducer.sum()));
+var impPct = imp.map(function(k, v) {
+  return ee.Number(v).divide(total).multiply(100).format('%.1f');
+});
+var ranked = imp.keys().sort(imp.values()).reverse();
+
+var desertArgmax = hardNegTest.classify(classifierRaw)
+  .filter(ee.Filter.eq('classification', 1)).size().divide(hardNegTest.size());
+var desertAtThr = hnProb.filter(ee.Filter.gte('classification', SELECTED_THRESHOLD))
+  .size().divide(hnN);
+var gbRecallAtThr = gbWaterProb.filter(ee.Filter.gte('classification', SELECTED_THRESHOLD))
+  .size().divide(gbWaterN);
+var gbLandFalseAtThr = gbLandProb.filter(ee.Filter.gte('classification', SELECTED_THRESHOLD))
+  .size().divide(gbLandN);
+
+print('ABSTRACT NUMBERS', ee.Dictionary({
+  'Train / internal test samples':      ee.List([trainSamples.size(), internalTestSamples.size()]),
+  'Internal OA (%)':                    pct(matrix.accuracy()),
+  'Internal kappa':                     k3(matrix.kappa()),
+  'Georgian Bay OA (%)':                pct(georgianMatrix.accuracy()),
+  'Georgian Bay kappa':                 k3(georgianMatrix.kappa()),
+  'Georgian Bay producer, water (%)':   pct(gbProducer.get([1, 0])),
+  'Georgian Bay user, water (%)':       pct(gbUser.get([0, 1])),
+  'Desert false-water at argmax (%)':   pct(desertArgmax),
+  'Selected threshold':                 SELECTED_THRESHOLD,
+  'Desert false-water at threshold (%)': pct(desertAtThr),
+  'GB water recall at threshold (%)':   pct(gbRecallAtThr),
+  'GB land false-water at threshold (%)': pct(gbLandFalseAtThr),
+  'Top feature':                        ranked.get(0),
+  'Feature ranking':                    ranked,
+  'Importance (%)':                     impPct
+}));
