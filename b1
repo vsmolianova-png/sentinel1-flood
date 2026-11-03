@@ -63,10 +63,6 @@ print('Kappa:', matrix.kappa());
 print('Producer accuracy:', matrix.producersAccuracy());
 print('User accuracy:', matrix.consumersAccuracy());
 
-// The decisive check. HAND at or near the top means terrain is doing
-// the separating and water recall should recover from v4's 77.9%.
-// HAND ranking low means the overlap is not topographic, and the
-// tradeoff has to be handled purely by threshold choice.
 print('Variable importance:', ee.Dictionary(classifierRaw.explain()).get('importance'));
 
 var hardNegTest = internalTestSamples.filter(ee.Filter.eq('source', 'hardneg'));
@@ -90,10 +86,6 @@ print('Kappa:', georgianMatrix.kappa());
 
 /* ==================================================================
  * 4. THRESHOLD SWEEP
- * ==================================================================
- * Desert false-water falls as the threshold rises; water recall falls
- * with it; shoreline false-water barely moves. Pick where the desert
- * curve flattens, not where accuracy peaks.
  * ================================================================== */
 
 var gbWaterProb = georgianSamples.filter(ee.Filter.eq('class', 1)).classify(classifierProb);
@@ -119,21 +111,24 @@ for (var t = 0; t < thresholds.length; t++) {
 
 
 /* ==================================================================
- * 5. OPTIONAL — SAVE THE CLASSIFIER
+ * 5. SAVE THE CLASSIFIER
  * ==================================================================
- * Storing the trained forest means B2 does not retrain, which saves a
- * little compute and guarantees B1 and B2 use exactly the same model.
+ * Run this script, then start the task in the Tasks tab. The asset
+ * is what the flood app and B2–B5 can load instead of retraining.
  * ================================================================== */
-/*
+
 Export.classifier.toAsset({
   classifier: classifierRaw,
   description: 's1_water_RF_v5',
   assetId: 'users/vsmolianova/s1_water_RF_v5'
 });
-*/
 
-// ---- ABSTRACT NUMBERS (end of B1) ----
-var SELECTED_THRESHOLD = 0.50;   // <-- set from the sweep
+
+/* ==================================================================
+ * 6. ABSTRACT NUMBERS
+ * ================================================================== */
+
+var SELECTED_THRESHOLD = 0.50;
 
 var pct = function(x) { return ee.Number(x).multiply(100).format('%.1f'); };
 var k3  = function(x) { return ee.Number(x).format('%.3f'); };
