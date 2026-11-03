@@ -13,7 +13,7 @@
 
 /* ---- SET THESE ---------------------------------------------------- */
 var CLASSIFIER_ASSET = 'users/YOUR_USERNAME/s1_water_RF_v5';
-var SAMPLE_ASSET     = 'users/YOUR_USERNAME/s1_water_samples_v5';
+var SAMPLE_ASSET     =  'users/vsmolianova/s1_water_samples_v5';
 var USE_CLASSIFIER_ASSET = true;    // false = retrain from SAMPLE_ASSET each run (slower)
 var PAPER_URL = '';                 // optional link shown in the panel
 /* ------------------------------------------------------------------ */
