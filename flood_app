@@ -7,22 +7,21 @@
  *   2. A pixel is flooded if VV fell >= T dB below that baseline, it
  *      is not normal water, slope < 5 deg, and it belongs to a patch
  *      of >= N pixels.
- * The feature recipe is identical to the training scripts, which is
- * what allows the stored classifier to be applied to new scenes.
  **********************************************************************/
 
-/* ---- SET THESE ---------------------------------------------------- */
-var CLASSIFIER_ASSET = 'users/vsmolianova/s1_water_samples_v5';
-var SAMPLE_ASSET     =  'users/vsmolianova/s1_water_samples_v5';
-var USE_CLASSIFIER_ASSET = true;    // false = retrain from SAMPLE_ASSET each run (slower)
-var PAPER_URL = '';                 // optional link shown in the panel
+/* ---- ASSETS ------------------------------------------------------- */
+var ASSET_PREFIX = 'users/vsmolianova/';
 /* ------------------------------------------------------------------ */
+
+var SAMPLE_ASSET     = ASSET_PREFIX + 's1_water_samples_v5';
+var CLASSIFIER_ASSET = ASSET_PREFIX + 's1_water_RF_v5';
+var USE_CLASSIFIER_ASSET = true;    // false = retrain from SAMPLE_ASSET each run
+var PAPER_URL = '';                 // optional link shown in the panel
 
 var MAX_AOI_KM2   = 25000;
 var STATS_SCALE   = 200;
 var SPECKLE_M     = 30;
 var MAX_SLOPE_DEG = 5;
-var WATER_P       = 0.50;
 
 var bands = ['VV', 'VH', 'VV_VH_ratio', 'VV_texture', 'VH_texture',
              'VV_minus_VH', 'HAND', 'slope'];
@@ -31,14 +30,16 @@ var slope = ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).rename('slope');
 var terrainStack = ee.Image('MERIT/Hydro/v1_0_1').select('hnd')
   .unmask(0).rename('HAND').addBands(slope);
 
-var classifierProb = USE_CLASSIFIER_ASSET
-  ? ee.Classifier.load(CLASSIFIER_ASSET).setOutputMode('PROBABILITY')
+// A stored classifier keeps the mode it was exported with (CLASSIFICATION);
+// for two classes the majority vote equals probability >= 0.50.
+var classifier = USE_CLASSIFIER_ASSET
+  ? ee.Classifier.load(CLASSIFIER_ASSET)
   : ee.Classifier.smileRandomForest({numberOfTrees: 200, seed: 42}).train({
       features: ee.FeatureCollection(SAMPLE_ASSET)
         .filter(ee.Filter.neq('source', 'georgian'))
         .randomColumn('random', 99).filter(ee.Filter.lt('random', 0.7)),
       classProperty: 'class', inputProperties: bands
-    }).setOutputMode('PROBABILITY');
+    });
 
 
 /* ==================================================================
@@ -117,10 +118,11 @@ panel.add(ui.Panel([
 ], ui.Panel.Layout.flow('horizontal')));
 panel.add(aoiLabel);
 
-var aoi = null;
+var aoi = null, aoiKm2 = 0;
 function setAoiFromGeometry(g) {
   aoi = g;
   g.area({maxError: 100}).divide(1e6).evaluate(function(km2) {
+    aoiKm2 = km2;
     aoiLabel.setValue('Area: ' + Math.round(km2).toLocaleString() + ' km²' +
       (km2 > MAX_AOI_KM2 ? '  — too large, draw a smaller area' : ''));
   });
@@ -197,6 +199,11 @@ exampleButton.onClick(function() {
 runButton.onClick(function() {
   results.clear(); downloadPanel.clear();
   if (!aoi) { status.setValue('Set an area first.'); return; }
+  if (aoiKm2 > MAX_AOI_KM2) {
+    status.setValue('Area too large — draw an area under ' +
+      MAX_AOI_KM2.toLocaleString() + ' km².');
+    return;
+  }
   var start = startBox.getValue(), end = endBox.getValue();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end)) {
     status.setValue('Dates must be YYYY-MM-DD.'); return;
@@ -250,7 +257,7 @@ runButton.onClick(function() {
       var base = makeStack(baseCol, aoi);
       var dVV  = ev.select('VV').subtract(base.select('VV'));
       var valid = ev.select('VV').mask().and(base.select('VV').mask());
-      var normalWater = base.classify(classifierProb).gte(WATER_P);
+      var normalWater = base.classify(classifier).eq(1);
       var flood = dVV.lte(-thr).and(normalWater.not()).and(slope.lt(MAX_SLOPE_DEG))
         .updateMask(valid);
       var floodFinal = flood.selfMask().connectedPixelCount(25, true).gte(minPix)
