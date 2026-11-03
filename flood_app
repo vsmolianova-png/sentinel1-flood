@@ -1,0 +1,317 @@
+/**********************************************************************
+ * SENTINEL-1 FLOOD ANOMALY — EARTH ENGINE APP
+ * ------------------------------------------------------------------
+ * Two-stage flood detection:
+ *   1. A globally trained random forest marks water that is normally
+ *      present in the event season (run on a multi-year baseline).
+ *   2. A pixel is flooded if VV fell >= T dB below that baseline, it
+ *      is not normal water, slope < 5 deg, and it belongs to a patch
+ *      of >= N pixels.
+ * The feature recipe is identical to the training scripts, which is
+ * what allows the stored classifier to be applied to new scenes.
+ **********************************************************************/
+
+/* ---- SET THESE ---------------------------------------------------- */
+var CLASSIFIER_ASSET = 'users/YOUR_USERNAME/s1_water_RF_v5';
+var SAMPLE_ASSET     = 'users/YOUR_USERNAME/s1_water_samples_v5';
+var USE_CLASSIFIER_ASSET = true;    // false = retrain from SAMPLE_ASSET each run (slower)
+var PAPER_URL = '';                 // optional link shown in the panel
+/* ------------------------------------------------------------------ */
+
+var MAX_AOI_KM2   = 25000;
+var STATS_SCALE   = 200;
+var SPECKLE_M     = 30;
+var MAX_SLOPE_DEG = 5;
+var WATER_P       = 0.50;
+
+var bands = ['VV', 'VH', 'VV_VH_ratio', 'VV_texture', 'VH_texture',
+             'VV_minus_VH', 'HAND', 'slope'];
+
+var slope = ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).rename('slope');
+var terrainStack = ee.Image('MERIT/Hydro/v1_0_1').select('hnd')
+  .unmask(0).rename('HAND').addBands(slope);
+
+var classifierProb = USE_CLASSIFIER_ASSET
+  ? ee.Classifier.load(CLASSIFIER_ASSET).setOutputMode('PROBABILITY')
+  : ee.Classifier.smileRandomForest({numberOfTrees: 200, seed: 42}).train({
+      features: ee.FeatureCollection(SAMPLE_ASSET)
+        .filter(ee.Filter.neq('source', 'georgian'))
+        .randomColumn('random', 99).filter(ee.Filter.lt('random', 0.7)),
+      classProperty: 'class', inputProperties: bands
+    }).setOutputMode('PROBABILITY');
+
+
+/* ==================================================================
+ * SENTINEL-1 HELPERS (same recipe as Scripts A and B5)
+ * ================================================================== */
+
+function getS1(aoi, pass, orbit) {
+  var s1 = ee.ImageCollection('COPERNICUS/S1_GRD')
+    .filterBounds(aoi)
+    .filter(ee.Filter.eq('instrumentMode', 'IW'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+    .select(['VV', 'VH']);
+  if (pass)  { s1 = s1.filter(ee.Filter.eq('orbitProperties_pass', pass)); }
+  if (orbit) { s1 = s1.filter(ee.Filter.eq('relativeOrbitNumber_start', orbit)); }
+  return s1;
+}
+
+function makeStack(col, aoi) {
+  var median = col.median().clip(aoi);
+  var sk = ee.Kernel.circle({radius: SPECKLE_M, units: 'meters'});
+  var vv = median.select('VV').focal_median({kernel: sk}).rename('VV');
+  var vh = median.select('VH').focal_median({kernel: sk}).rename('VH');
+  var tk = ee.Kernel.circle({radius: 30, units: 'meters'});
+  return vv.addBands(vh)
+    .addBands(vv.divide(vh).rename('VV_VH_ratio'))
+    .addBands(vv.reduceNeighborhood({reducer: ee.Reducer.stdDev(), kernel: tk}).rename('VV_texture'))
+    .addBands(vh.reduceNeighborhood({reducer: ee.Reducer.stdDev(), kernel: tk}).rename('VH_texture'))
+    .addBands(vv.subtract(vh).rename('VV_minus_VH'))
+    .addBands(terrainStack.clip(aoi))
+    .select(bands);
+}
+
+function dayOfYear(dateStr) {
+  var d = new Date(dateStr + 'T00:00:00Z');
+  var jan1 = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  return Math.floor((d - jan1) / 86400000) + 1;
+}
+
+
+/* ==================================================================
+ * UI
+ * ================================================================== */
+
+ui.root.clear();
+var map = ui.Map();
+map.setOptions('HYBRID');
+map.style().set('cursor', 'crosshair');
+var panel = ui.Panel({style: {width: '400px', padding: '10px'}});
+ui.root.add(panel);
+ui.root.add(map);
+
+panel.add(ui.Label('Sentinel-1 Flood Anomaly', {fontSize: '22px', fontWeight: 'bold'}));
+panel.add(ui.Label(
+  'Draw an area, choose an event window, and the app compares the event ' +
+  'radar scene with a typical-season baseline from previous years. Water ' +
+  'that is normally present is removed by a globally trained classifier; ' +
+  'what remains is flood.'));
+if (PAPER_URL) { panel.add(ui.Label('Read the method', {}, PAPER_URL)); }
+
+function step(t) { return ui.Label(t, {fontWeight: 'bold', margin: '12px 0 4px 0'}); }
+
+// ---- Step 1: area ----
+panel.add(step('1. Area of interest'));
+var drawing = map.drawingTools();
+drawing.setShown(false);
+var aoiLabel = ui.Label('No area set.');
+panel.add(ui.Panel([
+  ui.Button('Draw a rectangle', function() {
+    drawing.setShape('rectangle'); drawing.setShown(true); drawing.draw();
+  }),
+  ui.Button('Use current map view', function() {
+    drawing.layers().reset();
+    setAoiFromGeometry(ee.Geometry.Rectangle(map.getBounds()));
+  })
+], ui.Panel.Layout.flow('horizontal')));
+panel.add(aoiLabel);
+
+var aoi = null;
+function setAoiFromGeometry(g) {
+  aoi = g;
+  g.area({maxError: 100}).divide(1e6).evaluate(function(km2) {
+    aoiLabel.setValue('Area: ' + Math.round(km2).toLocaleString() + ' km²' +
+      (km2 > MAX_AOI_KM2 ? '  — too large, draw a smaller area' : ''));
+  });
+}
+drawing.onDraw(function(geometry) {
+  setAoiFromGeometry(geometry);
+  drawing.setShown(false);
+});
+drawing.onEdit(function(geometry) { setAoiFromGeometry(geometry); });
+
+// ---- Step 2: dates ----
+panel.add(step('2. Event window (YYYY-MM-DD)'));
+var startBox = ui.Textbox({placeholder: 'start', value: '2022-06-17', style: {width: '140px'}});
+var endBox   = ui.Textbox({placeholder: 'end',   value: '2022-06-24', style: {width: '140px'}});
+panel.add(ui.Panel([ui.Label('From'), startBox, ui.Label('to'), endBox],
+  ui.Panel.Layout.flow('horizontal')));
+
+// ---- Step 3: parameters ----
+panel.add(step('3. Parameters'));
+var yearsSlider = ui.Slider({min: 1, max: 8, value: 6, step: 1, style: {width: '300px'}});
+panel.add(ui.Label('Baseline: same window in the previous N years'));
+panel.add(yearsSlider);
+var thrSlider = ui.Slider({min: 1, max: 6, value: 3, step: 0.5, style: {width: '300px'}});
+panel.add(ui.Label('Anomaly threshold: VV drop below baseline (dB)'));
+panel.add(thrSlider);
+var patchSlider = ui.Slider({min: 1, max: 25, value: 8, step: 1, style: {width: '300px'}});
+panel.add(ui.Label('Minimum flood patch (pixels at 10 m)'));
+panel.add(patchSlider);
+var passSelect = ui.Select({items: ['DESCENDING', 'ASCENDING'], value: 'DESCENDING',
+  style: {width: '160px'}});
+panel.add(ui.Panel([ui.Label('Orbit pass'), passSelect], ui.Panel.Layout.flow('horizontal')));
+
+// ---- Step 4: run ----
+panel.add(step('4. Run'));
+var runButton = ui.Button({label: 'Detect flood', style: {width: '200px'}});
+var exampleButton = ui.Button('Load the Sylhet 2022 example');
+panel.add(ui.Panel([runButton, exampleButton], ui.Panel.Layout.flow('horizontal')));
+var status = ui.Label('', {color: '#555'});
+panel.add(status);
+
+// ---- Results ----
+panel.add(step('Results'));
+var results = ui.Panel();
+panel.add(results);
+
+// ---- Legend ----
+function legendRow(color, text) {
+  return ui.Panel([
+    ui.Label('', {backgroundColor: color, padding: '8px', margin: '0 8px 4px 0'}),
+    ui.Label(text, {margin: '0'})
+  ], ui.Panel.Layout.flow('horizontal'));
+}
+panel.add(step('Legend'));
+panel.add(legendRow('#d7301f', 'Flood (anomalous water)'));
+panel.add(legendRow('#2b6cb0', 'Normal water in this season'));
+panel.add(legendRow('#bdbdbd', 'Not imaged in both windows'));
+
+var downloadPanel = ui.Panel();
+panel.add(downloadPanel);
+
+exampleButton.onClick(function() {
+  var g = ee.Geometry.Rectangle([91.00, 24.40, 92.20, 25.20]);
+  drawing.layers().reset();
+  setAoiFromGeometry(g);
+  startBox.setValue('2022-06-17'); endBox.setValue('2022-06-24');
+  map.centerObject(g, 9);
+});
+
+
+/* ==================================================================
+ * RUN
+ * ================================================================== */
+
+runButton.onClick(function() {
+  results.clear(); downloadPanel.clear();
+  if (!aoi) { status.setValue('Set an area first.'); return; }
+  var start = startBox.getValue(), end = endBox.getValue();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end)) {
+    status.setValue('Dates must be YYYY-MM-DD.'); return;
+  }
+  var pass = passSelect.getValue();
+  var nYears = yearsSlider.getValue();
+  var thr = thrSlider.getValue();
+  var minPix = patchSlider.getValue();
+  var eventYear = parseInt(start.substr(0, 4), 10);
+  var doy0 = dayOfYear(start), doy1 = dayOfYear(end);
+  if (doy1 < doy0) { status.setValue('The window must not cross a year boundary.'); return; }
+
+  runButton.setDisabled(true);
+  status.setValue('Finding the orbit with the best coverage…');
+
+  var evAll = getS1(aoi, pass, null).filterDate(start, end);
+  evAll.aggregate_histogram('relativeOrbitNumber_start').evaluate(function(hist, err) {
+    if (err) { fail('Earth Engine error: ' + err); return; }
+    var orbits = Object.keys(hist || {});
+    if (orbits.length === 0) {
+      fail('No Sentinel-1 ' + pass.toLowerCase() + ' scenes in that window. Try the other pass or widen the dates.');
+      return;
+    }
+    var best = orbits.sort(function(a, b) { return hist[b] - hist[a]; })[0];
+    var orbit = parseInt(best, 10);
+    status.setValue('Orbit ' + orbit + ' selected. Building baseline…');
+
+    var eventCol = getS1(aoi, pass, orbit).filterDate(start, end);
+    var baseCol  = getS1(aoi, pass, orbit)
+      .filter(ee.Filter.calendarRange(eventYear - nYears, eventYear - 1, 'year'))
+      .filter(ee.Filter.calendarRange(doy0, doy1, 'day_of_year'))
+      .map(function(img) {
+        return img.set('year', ee.Date(img.get('system:time_start')).get('year'));
+      });
+
+    ee.Dictionary({
+      eventN: eventCol.size(),
+      baseN: baseCol.size(),
+      baseYears: baseCol.aggregate_histogram('year')
+    }).evaluate(function(info, err2) {
+      if (err2) { fail('Earth Engine error: ' + err2); return; }
+      if (info.baseN === 0) {
+        fail('Orbit ' + orbit + ' has no scenes in the same window of the previous ' +
+             nYears + ' years. Increase N or try the other pass.');
+        return;
+      }
+      var years = Object.keys(info.baseYears).sort();
+      status.setValue('Computing flood map…');
+
+      var ev   = makeStack(eventCol, aoi);
+      var base = makeStack(baseCol, aoi);
+      var dVV  = ev.select('VV').subtract(base.select('VV'));
+      var valid = ev.select('VV').mask().and(base.select('VV').mask());
+      var normalWater = base.classify(classifierProb).gte(WATER_P);
+      var flood = dVV.lte(-thr).and(normalWater.not()).and(slope.lt(MAX_SLOPE_DEG))
+        .updateMask(valid);
+      var floodFinal = flood.selfMask().connectedPixelCount(25, true).gte(minPix)
+        .unmask(0).updateMask(valid).rename('flood');
+
+      map.layers().reset();
+      map.addLayer(ee.Image(1).clip(aoi).updateMask(valid.not().unmask(1)).clip(aoi),
+        {palette: ['bdbdbd']}, 'Not imaged', true, 0.6);
+      map.addLayer(ev.select('VV'), {min: -25, max: -5}, 'Event VV (dB)', false);
+      map.addLayer(base.select('VV'), {min: -25, max: -5}, 'Baseline VV (dB)', false);
+      map.addLayer(dVV, {min: -8, max: 2, palette: ['#08306b', '#6baed6', '#f7f7f7', '#fdae61']},
+        'VV change (dB)', false);
+      map.addLayer(normalWater.selfMask(), {palette: ['2b6cb0']}, 'Normal water');
+      map.addLayer(floodFinal.selfMask(), {palette: ['d7301f']}, 'Flood');
+      map.addLayer(ee.Image().byte().paint(aoi, 1, 2), {palette: ['ffffff']}, 'Area');
+      map.centerObject(aoi);
+
+      var areaImg = ee.Image.pixelArea().divide(1e6);
+      areaImg.updateMask(valid).rename('imaged')
+        .addBands(areaImg.updateMask(normalWater.and(valid)).rename('normal'))
+        .addBands(areaImg.updateMask(floodFinal.eq(1)).rename('flood'))
+        .reduceRegion({reducer: ee.Reducer.sum(), geometry: aoi, scale: STATS_SCALE,
+                       maxPixels: 1e10, tileScale: 8})
+        .evaluate(function(s, err3) {
+          if (err3) { fail('Earth Engine error: ' + err3); return; }
+          var pct = s.imaged > 0 ? (100 * s.flood / s.imaged).toFixed(1) : '0';
+          results.clear();
+          results.add(ui.Label('Flood area: ' + Math.round(s.flood).toLocaleString() + ' km²  (' +
+            pct + ' % of imaged area)', {fontWeight: 'bold'}));
+          results.add(ui.Label('Imaged area: ' + Math.round(s.imaged).toLocaleString() + ' km²'));
+          results.add(ui.Label('Normal water in this season: ' +
+            Math.round(s.normal).toLocaleString() + ' km²'));
+          results.add(ui.Label('Event: ' + info.eventN + ' scene(s), orbit ' + orbit +
+            ', ' + pass.toLowerCase()));
+          results.add(ui.Label('Baseline: ' + info.baseN + ' scene(s) from ' +
+            years.join(', ') + ' — years with no scenes are simply absent'));
+          results.add(ui.Label('Rule: VV ≥ ' + thr + ' dB below baseline, not normal water, ' +
+            'slope < ' + MAX_SLOPE_DEG + '°, patches ≥ ' + minPix + ' px', {color: '#555'}));
+          status.setValue('Done. Toggle layers in the map\'s layer list.');
+          runButton.setDisabled(false);
+
+          downloadPanel.clear();
+          downloadPanel.add(ui.Label('Preparing download link (30 m GeoTIFF, small areas only)…',
+            {color: '#555'}));
+          floodFinal.uint8().getDownloadURL({
+            region: aoi, scale: 30, crs: 'EPSG:4326', format: 'GEO_TIFF',
+            name: 'flood_anomaly_30m'
+          }, function(url, err4) {
+            downloadPanel.clear();
+            if (err4 || !url) {
+              downloadPanel.add(ui.Label('Download not available for an area this large (32 MB limit).',
+                {color: '#555'}));
+            } else {
+              downloadPanel.add(ui.Label('Download flood map (30 m GeoTIFF)', {}, url));
+            }
+          });
+        });
+    });
+  });
+
+  function fail(msg) { status.setValue(msg); runButton.setDisabled(false); }
+});
+
+map.setCenter(91.6, 24.8, 8);
