@@ -15,7 +15,7 @@ var ASSET_PREFIX = 'users/vsmolianova/';
 
 var SAMPLE_ASSET     = ASSET_PREFIX + 's1_water_samples_v5';
 var CLASSIFIER_ASSET = ASSET_PREFIX + 's1_water_RF_v5';
-var USE_CLASSIFIER_ASSET = false;    // false = retrain from SAMPLE_ASSET each run
+var USE_CLASSIFIER_ASSET = true;    // false = retrain from SAMPLE_ASSET each run
 var PAPER_URL = '';                 // optional link shown in the panel
 
 var MAX_AOI_KM2   = 25000;
