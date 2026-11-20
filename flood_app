@@ -254,12 +254,11 @@ runButton.onClick(function() {
   var doy0 = dayOfYear(start), doy1 = dayOfYear(end);
   if (doy1 < doy0) { status.setValue('The window must not cross a year boundary.'); return; }
 
-  // Statistics scale grows with the area so the sum stays near 1 M pixels:
-  // 30 m under 900 km², ~100 m at 10,000 km², ~160 m at the 25,000 km² cap.
+  // Statistics scale grows with the area so the sum stays near 1 M pixels.
   var statsScale = Math.max(30, Math.ceil(Math.sqrt(aoiKm2)));
 
   runButton.setDisabled(true);
-  status.setValue('Finding the orbit with the best coverage…');
+  status.setValue('Finding available orbits…');
 
   var evAll = getS1(aoi, pass, null).filterDate(start, end);
   evAll.aggregate_histogram('relativeOrbitNumber_start').evaluate(function(hist, err) {
@@ -269,106 +268,136 @@ runButton.onClick(function() {
       fail('No Sentinel-1 ' + pass.toLowerCase() + ' scenes in that window. Try the other pass or widen the dates.');
       return;
     }
-    var best = orbits.sort(function(a, b) { return hist[b] - hist[a]; })[0];
-    var orbit = parseInt(best, 10);
-    status.setValue('Orbit ' + orbit + ' selected. Building baseline…');
 
-    var eventCol = getS1(aoi, pass, orbit).filterDate(start, end);
-    var baseCol  = getS1(aoi, pass, orbit)
-      .filter(ee.Filter.calendarRange(eventYear - nYears, eventYear - 1, 'year'))
-      .filter(ee.Filter.calendarRange(doy0, doy1, 'day_of_year'))
-      .map(function(img) {
-        return img.set('year', ee.Date(img.get('system:time_start')).get('year'));
-      });
+    // Pick the orbit that COVERS the most ground, not the one with the most
+    // scenes. A frequently revisited orbit whose swath clips the area gives a
+    // small imaged area and a correspondingly meaningless flood figure.
+    status.setValue('Measuring coverage for ' + orbits.length + ' orbit(s)…');
+    var covDict = {};
+    orbits.forEach(function(o) {
+      covDict[o] = getS1(aoi, pass, parseInt(o, 10)).filterDate(start, end)
+        .median().select('VV').mask()
+        .reduceRegion({reducer: ee.Reducer.mean(), geometry: aoi, scale: 1000,
+                       maxPixels: 1e9, bestEffort: true}).get('VV');
+    });
 
-    ee.Dictionary({
-      eventN: eventCol.size(),
-      baseN: baseCol.size(),
-      baseYears: baseCol.aggregate_histogram('year')
-    }).evaluate(function(info, err2) {
-      if (err2) { fail('Earth Engine error: ' + err2); return; }
-      if (info.baseN === 0) {
-        fail('Orbit ' + orbit + ' has no scenes in the same window of the previous ' +
-             nYears + ' years. Increase N or try the other pass.');
-        return;
-      }
-      var years = Object.keys(info.baseYears).sort();
-      status.setValue('Computing flood map at ' + statsScale + ' m…');
+    ee.Dictionary(covDict).evaluate(function(cov, errC) {
+      if (errC) { fail('Earth Engine error: ' + errC); return; }
+      var best = orbits.slice().sort(function(a, b) {
+        var d = (cov[b] || 0) - (cov[a] || 0);
+        return d !== 0 ? d : hist[b] - hist[a];
+      })[0];
+      var orbit = parseInt(best, 10);
+      var orbitCov = (100 * (cov[best] || 0)).toFixed(1);
+      status.setValue('Orbit ' + orbit + ' selected, covering ' + orbitCov +
+        ' % of the area. Building baseline…');
 
-      var ev   = makeStack(eventCol, aoi);
-      var base = makeStack(baseCol, aoi);
-      var dVV  = ev.select('VV').subtract(base.select('VV'));
-      var valid = ev.select('VV').mask().and(base.select('VV').mask());
-      var normalWater = base.classify(classifier).eq(1);
-      var flood = dVV.lte(-thr).and(normalWater.not()).and(slope.lt(MAX_SLOPE_DEG))
-        .updateMask(valid);
-
-      // Minimum patch expressed as an AREA so the rule means the same thing
-      // on the map and in the statistics at any scale.
-      var patchArea = flood.selfMask().connectedPixelCount(25, true)
-        .multiply(ee.Image.pixelArea());
-      var floodFinal = patchArea.gte(minPix * 100 * 0.9)
-        .unmask(0).updateMask(valid).rename('flood');
-
-      map.layers().reset();
-      map.addLayer(ee.Image(1).clip(aoi).updateMask(valid.not().unmask(1)).clip(aoi),
-        {palette: ['bdbdbd']}, 'Not imaged', true, 0.6);
-      map.addLayer(ev.select('VV'), {min: -25, max: -5}, 'Event VV (dB)', false);
-      map.addLayer(base.select('VV'), {min: -25, max: -5}, 'Baseline VV (dB)', false);
-      map.addLayer(dVV, {min: -8, max: 2, palette: ['#08306b', '#6baed6', '#f7f7f7', '#fdae61']},
-        'VV change (dB)', false);
-      map.addLayer(normalWater.selfMask(), {palette: ['2b6cb0']}, 'Normal water');
-      map.addLayer(floodFinal.selfMask(), {palette: ['d7301f']}, 'Flood');
-      map.addLayer(ee.Image().byte().paint(aoi, 1, 2), {palette: ['ffffff']}, 'Area');
-      map.centerObject(aoi);
-
-      var areaImg = ee.Image.pixelArea().divide(1e6);
-      areaImg.updateMask(valid).rename('imaged')
-        .addBands(areaImg.updateMask(normalWater.and(valid)).rename('normal'))
-        .addBands(areaImg.updateMask(floodFinal.eq(1)).rename('flood'))
-        .reduceRegion({reducer: ee.Reducer.sum(), geometry: aoi, scale: statsScale,
-                       maxPixels: 1e10, tileScale: 8})
-        .evaluate(function(s, err3) {
-          if (err3) { fail('Earth Engine error: ' + err3); return; }
-          var floodKm2 = s.flood || 0, imagedKm2 = s.imaged || 0, normalKm2 = s.normal || 0;
-          var fmt = function(x) {
-            return x < 100 ? x.toFixed(1) : Math.round(x).toLocaleString();
-          };
-          var pct = imagedKm2 > 0 ? (100 * floodKm2 / imagedKm2).toFixed(2) : '0';
-          results.clear();
-          results.add(ui.Label('Flood area: ' + fmt(floodKm2) + ' km²  (' + pct +
-            ' % of imaged area)', {fontWeight: 'bold'}));
-          results.add(ui.Label('Imaged area: ' + fmt(imagedKm2) + ' km²'));
-          results.add(ui.Label('Normal water in this season: ' + fmt(normalKm2) + ' km²'));
-          results.add(ui.Label('Event: ' + info.eventN + ' scene(s), orbit ' + orbit +
-            ', ' + pass.toLowerCase()));
-          results.add(ui.Label('Baseline: ' + info.baseN + ' scene(s) from ' +
-            years.join(', ') + ' — years with no scenes are simply absent'));
-          results.add(ui.Label('Rule: VV ≥ ' + thr + ' dB below baseline, not normal water, ' +
-            'slope < ' + MAX_SLOPE_DEG + '°, patches ≥ ' + (minPix / 100).toFixed(2) + ' ha',
-            {color: '#555'}));
-          results.add(ui.Label('Areas computed at ' + statsScale + ' m; the map is drawn at ' +
-            'the zoom level\'s resolution, so the smallest patches can differ.',
-            {color: '#555'}));
-          status.setValue('Done. Toggle layers in the map\'s layer list.');
-          runButton.setDisabled(false);
-
-          downloadPanel.clear();
-          downloadPanel.add(ui.Label('Preparing download link (30 m GeoTIFF, small areas only)…',
-            {color: '#555'}));
-          floodFinal.uint8().getDownloadURL({
-            region: aoi, scale: 30, crs: 'EPSG:4326', format: 'GEO_TIFF',
-            name: 'flood_anomaly_30m'
-          }, function(url, err4) {
-            downloadPanel.clear();
-            if (err4 || !url) {
-              downloadPanel.add(ui.Label('Download not available for an area this large (32 MB limit).',
-                {color: '#555'}));
-            } else {
-              downloadPanel.add(ui.Label('Download flood map (30 m GeoTIFF)', {}, url));
-            }
-          });
+      var eventCol = getS1(aoi, pass, orbit).filterDate(start, end);
+      var baseCol  = getS1(aoi, pass, orbit)
+        .filter(ee.Filter.calendarRange(eventYear - nYears, eventYear - 1, 'year'))
+        .filter(ee.Filter.calendarRange(doy0, doy1, 'day_of_year'))
+        .map(function(img) {
+          return img.set('year', ee.Date(img.get('system:time_start')).get('year'));
         });
+
+      ee.Dictionary({
+        eventN: eventCol.size(),
+        baseN: baseCol.size(),
+        baseYears: baseCol.aggregate_histogram('year')
+      }).evaluate(function(info, err2) {
+        if (err2) { fail('Earth Engine error: ' + err2); return; }
+        if (info.baseN === 0) {
+          fail('Orbit ' + orbit + ' has no scenes in the same window of the previous ' +
+               nYears + ' years. Increase N or try the other pass.');
+          return;
+        }
+        var years = Object.keys(info.baseYears).sort();
+        status.setValue('Computing flood map at ' + statsScale + ' m…');
+
+        var ev   = makeStack(eventCol, aoi);
+        var base = makeStack(baseCol, aoi);
+        var dVV  = ev.select('VV').subtract(base.select('VV'));
+        var valid = ev.select('VV').mask().and(base.select('VV').mask());
+        var normalWater = base.classify(classifier).eq(1);
+        var flood = dVV.lte(-thr).and(normalWater.not()).and(slope.lt(MAX_SLOPE_DEG))
+          .updateMask(valid);
+
+        // Minimum patch expressed as an AREA so the rule means the same thing
+        // on the map and in the statistics at any scale.
+        var patchArea = flood.selfMask().connectedPixelCount(25, true)
+          .multiply(ee.Image.pixelArea());
+        var floodFinal = patchArea.gte(minPix * 100 * 0.9)
+          .unmask(0).updateMask(valid).rename('flood');
+
+        map.layers().reset();
+        map.addLayer(ee.Image(1).clip(aoi).updateMask(valid.not().unmask(1)).clip(aoi),
+          {palette: ['bdbdbd']}, 'Not imaged', true, 0.6);
+        map.addLayer(ev.select('VV'), {min: -25, max: -5}, 'Event VV (dB)', false);
+        map.addLayer(base.select('VV'), {min: -25, max: -5}, 'Baseline VV (dB)', false);
+        map.addLayer(dVV, {min: -8, max: 2, palette: ['#08306b', '#6baed6', '#f7f7f7', '#fdae61']},
+          'VV change (dB)', false);
+        map.addLayer(normalWater.selfMask(), {palette: ['2b6cb0']}, 'Normal water');
+        map.addLayer(floodFinal.selfMask(), {palette: ['d7301f']}, 'Flood');
+        map.addLayer(ee.Image().byte().paint(aoi, 1, 2), {palette: ['ffffff']}, 'Area');
+        map.centerObject(aoi);
+
+        var areaImg = ee.Image.pixelArea().divide(1e6);
+        areaImg.updateMask(valid).rename('imaged')
+          .addBands(areaImg.updateMask(normalWater.and(valid)).rename('normal'))
+          .addBands(areaImg.updateMask(floodFinal.eq(1)).rename('flood'))
+          .reduceRegion({reducer: ee.Reducer.sum(), geometry: aoi, scale: statsScale,
+                         maxPixels: 1e10, tileScale: 8})
+          .evaluate(function(s, err3) {
+            if (err3) { fail('Earth Engine error: ' + err3); return; }
+            var floodKm2 = s.flood || 0, imagedKm2 = s.imaged || 0, normalKm2 = s.normal || 0;
+            var fmt = function(x) {
+              return x < 100 ? x.toFixed(1) : Math.round(x).toLocaleString();
+            };
+            var pct = imagedKm2 > 0 ? (100 * floodKm2 / imagedKm2).toFixed(2) : '0';
+            var imagedShare = aoiKm2 > 0 ? (100 * imagedKm2 / aoiKm2) : 0;
+            results.clear();
+            results.add(ui.Label('Flood area: ' + fmt(floodKm2) + ' km²  (' + pct +
+              ' % of imaged area)', {fontWeight: 'bold'}));
+            results.add(ui.Label('Imaged area: ' + fmt(imagedKm2) + ' km² \u2014 ' +
+              imagedShare.toFixed(0) + ' % of the area you drew',
+              {color: imagedShare < 80 ? '#b30000' : '#000000'}));
+            if (imagedShare < 80) {
+              results.add(ui.Label('Warning: much of your area was not imaged on this ' +
+                'orbit, so the flood figure covers only the part that was. Try the other ' +
+                'orbit pass, or use a smaller area inside the imaged strip.',
+                {color: '#b30000'}));
+            }
+            results.add(ui.Label('Normal water in this season: ' + fmt(normalKm2) + ' km²'));
+            results.add(ui.Label('Event: ' + info.eventN + ' scene(s), orbit ' + orbit +
+              ' (' + orbitCov + ' % coverage), ' + pass.toLowerCase()));
+            results.add(ui.Label('Baseline: ' + info.baseN + ' scene(s) from ' +
+              years.join(', ') + ' — years with no scenes are simply absent'));
+            results.add(ui.Label('Rule: VV ≥ ' + thr + ' dB below baseline, not normal water, ' +
+              'slope < ' + MAX_SLOPE_DEG + '°, patches ≥ ' + (minPix / 100).toFixed(2) + ' ha',
+              {color: '#555'}));
+            results.add(ui.Label('Areas computed at ' + statsScale + ' m; the map is drawn at ' +
+              'the zoom level\'s resolution, so the smallest patches can differ.',
+              {color: '#555'}));
+            status.setValue('Done. Toggle layers in the map\'s layer list.');
+            runButton.setDisabled(false);
+
+            downloadPanel.clear();
+            downloadPanel.add(ui.Label('Preparing download link (30 m GeoTIFF, small areas only)…',
+              {color: '#555'}));
+            floodFinal.uint8().getDownloadURL({
+              region: aoi, scale: 30, crs: 'EPSG:4326', format: 'GEO_TIFF',
+              name: 'flood_anomaly_30m'
+            }, function(url, err4) {
+              downloadPanel.clear();
+              if (err4 || !url) {
+                downloadPanel.add(ui.Label('Download not available for an area this large (32 MB limit).',
+                  {color: '#555'}));
+              } else {
+                downloadPanel.add(ui.Label('Download flood map (30 m GeoTIFF)', {}, url));
+              }
+            });
+          });
+      });
     });
   });
 
