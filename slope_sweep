@@ -1,0 +1,81 @@
+/* SLOPE-MASK SENSITIVITY SWEEP
+ * Same recipe as the published app. Orbit and statistics scale are the
+ * values the app itself selected for each site, so the slope_lt_5 column
+ * must reproduce Table 4 exactly. If it does, the sweep is trustworthy.
+ */
+var SAMPLE_ASSET = 'users/vsmolianova/s1_water_samples_v5';
+var SPECKLE_M = 30, THR = 3, N_YEARS = 6, MIN_HA = 5;
+var SLOPES = [5, 10, 15, 20, 90];
+
+var bands = ['VV','VH','VV_VH_ratio','VV_texture','VH_texture','VV_minus_VH','HAND','slope'];
+var slope = ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).rename('slope');
+var terrainStack = ee.Image('MERIT/Hydro/v1_0_1').select('hnd')
+  .unmask(0).rename('HAND').addBands(slope);
+
+var classifier = ee.Classifier.smileRandomForest({numberOfTrees:200, seed:42}).train({
+  features: ee.FeatureCollection(SAMPLE_ASSET)
+    .filter(ee.Filter.neq('source','georgian'))
+    .randomColumn('random',99).filter(ee.Filter.lt('random',0.7)),
+  classProperty:'class', inputProperties: bands});
+
+function getS1(aoi, orbit) {
+  return ee.ImageCollection('COPERNICUS/S1_GRD').filterBounds(aoi)
+    .filter(ee.Filter.eq('instrumentMode','IW'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation','VV'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation','VH'))
+    .filter(ee.Filter.eq('orbitProperties_pass','DESCENDING'))
+    .filter(ee.Filter.eq('relativeOrbitNumber_start', orbit))
+    .select(['VV','VH']);
+}
+
+function makeStack(col, aoi) {
+  var median = col.median().clip(aoi);
+  var sk = ee.Kernel.circle({radius: SPECKLE_M, units:'meters'});
+  var vv = median.select('VV').focal_median({kernel: sk}).rename('VV');
+  var vh = median.select('VH').focal_median({kernel: sk}).rename('VH');
+  var tk = ee.Kernel.circle({radius: 30, units:'meters'});
+  return vv.addBands(vh)
+    .addBands(vv.divide(vh).rename('VV_VH_ratio'))
+    .addBands(vv.reduceNeighborhood({reducer: ee.Reducer.stdDev(), kernel: tk}).rename('VV_texture'))
+    .addBands(vh.reduceNeighborhood({reducer: ee.Reducer.stdDev(), kernel: tk}).rename('VH_texture'))
+    .addBands(vv.subtract(vh).rename('VV_minus_VH'))
+    .addBands(terrainStack.clip(aoi)).select(bands);
+}
+
+function doy(s){var d=new Date(s+'T00:00:00Z');
+  var j=new Date(Date.UTC(d.getUTCFullYear(),0,1));
+  return Math.floor((d-j)/86400000)+1;}
+
+var SITES = [
+  {n:'1 Indus, Pakistan',     r:[67.8,26.5,69.0,27.6],   s:'2022-08-25', e:'2022-09-05', o:78,  sc:121},
+  {n:'2 Derna, Libya',        r:[22.0,32.3,22.9,32.9],   s:'2023-09-10', e:'2023-09-17', o:7,   sc:75},
+  {n:'3 Lismore, Australia',  r:[152.7,-29.2,153.4,-28.6], s:'2022-02-27', e:'2022-03-06', o:74, sc:68},
+  {n:'4 Rio Grande do Sul',   r:[-51.8,-30.4,-50.7,-29.4], s:'2024-05-03', e:'2024-05-12', o:24, sc:109},
+  {n:'5 Ahr valley, Germany', r:[6.7,50.3,7.4,50.7],     s:'2021-07-15', e:'2021-07-22', o:139, sc:47},
+  {n:'6 Sudd, South Sudan',   r:[30.0,6.9,31.3,8.1],     s:'2021-09-20', e:'2021-10-05', o:21,  sc:139}
+];
+
+var areaKm2 = ee.Image.pixelArea().divide(1e6);
+
+SITES.forEach(function(S){
+  var aoi = ee.Geometry.Rectangle(S.r);
+  var y = parseInt(S.s.substr(0,4),10);
+  var ev   = makeStack(getS1(aoi,S.o).filterDate(S.s,S.e), aoi);
+  var base = makeStack(getS1(aoi,S.o)
+      .filter(ee.Filter.calendarRange(y-N_YEARS, y-1, 'year'))
+      .filter(ee.Filter.calendarRange(doy(S.s), doy(S.e), 'day_of_year')), aoi);
+  var dVV = ev.select('VV').subtract(base.select('VV'));
+  var valid = ev.select('VV').mask().and(base.select('VV').mask());
+  var normalWater = base.classify(classifier).eq(1);
+  var minPix = Math.max(2, Math.ceil(MIN_HA*10000/(S.sc*S.sc)));
+  var maxCount = Math.min(1024, minPix+1);
+  var img = areaKm2.updateMask(valid).rename('imaged');
+  SLOPES.forEach(function(deg){
+    var fl = dVV.lte(-THR).and(normalWater.not()).and(slope.lt(deg)).updateMask(valid);
+    var ff = fl.reproject({crs:'EPSG:4326', scale:S.sc}).selfMask()
+      .connectedPixelCount(maxCount,true).gte(minPix).unmask(0).updateMask(valid);
+    img = img.addBands(areaKm2.updateMask(ff.eq(1)).rename('slope_lt_'+deg));
+  });
+  print(S.n, img.reduceRegion({reducer: ee.Reducer.sum(), geometry: aoi,
+    scale: S.sc, maxPixels: 1e10, tileScale: 8}));
+});

@@ -1,0 +1,71 @@
+/* WHY DERNA AND THE AHR FAIL — scene dates and threshold sweep */
+var SAMPLE_ASSET = 'users/vsmolianova/s1_water_samples_v5';
+var SPECKLE_M = 30, N_YEARS = 6, MIN_HA = 5;
+var THRS = [1.0, 1.5, 2.0, 3.0];
+var bands = ['VV','VH','VV_VH_ratio','VV_texture','VH_texture','VV_minus_VH','HAND','slope'];
+var slope = ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).rename('slope');
+var terrainStack = ee.Image('MERIT/Hydro/v1_0_1').select('hnd')
+  .unmask(0).rename('HAND').addBands(slope);
+var classifier = ee.Classifier.smileRandomForest({numberOfTrees:200, seed:42}).train({
+  features: ee.FeatureCollection(SAMPLE_ASSET)
+    .filter(ee.Filter.neq('source','georgian'))
+    .randomColumn('random',99).filter(ee.Filter.lt('random',0.7)),
+  classProperty:'class', inputProperties: bands});
+function getS1(aoi, orbit) {
+  return ee.ImageCollection('COPERNICUS/S1_GRD').filterBounds(aoi)
+    .filter(ee.Filter.eq('instrumentMode','IW'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation','VV'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation','VH'))
+    .filter(ee.Filter.eq('orbitProperties_pass','DESCENDING'))
+    .filter(ee.Filter.eq('relativeOrbitNumber_start', orbit)).select(['VV','VH']);}
+function makeStack(col, aoi) {
+  var median = col.median().clip(aoi);
+  var sk = ee.Kernel.circle({radius: SPECKLE_M, units:'meters'});
+  var vv = median.select('VV').focal_median({kernel: sk}).rename('VV');
+  var vh = median.select('VH').focal_median({kernel: sk}).rename('VH');
+  var tk = ee.Kernel.circle({radius: 30, units:'meters'});
+  return vv.addBands(vh).addBands(vv.divide(vh).rename('VV_VH_ratio'))
+    .addBands(vv.reduceNeighborhood({reducer: ee.Reducer.stdDev(), kernel: tk}).rename('VV_texture'))
+    .addBands(vh.reduceNeighborhood({reducer: ee.Reducer.stdDev(), kernel: tk}).rename('VH_texture'))
+    .addBands(vv.subtract(vh).rename('VV_minus_VH'))
+    .addBands(terrainStack.clip(aoi)).select(bands);}
+function doy(s){var d=new Date(s+'T00:00:00Z');
+  var j=new Date(Date.UTC(d.getUTCFullYear(),0,1));
+  return Math.floor((d-j)/86400000)+1;}
+var SITES = [
+  {n:'DERNA', r:[22.0,32.3,22.9,32.9], s:'2023-09-10', e:'2023-09-17', o:7,   sc:75,
+   peak:'dams burst late on 2023-09-10'},
+  {n:'AHR',   r:[6.7,50.3,7.4,50.7],   s:'2021-07-15', e:'2021-07-22', o:139, sc:47,
+   peak:'flood peaked overnight 2021-07-14/15'}
+];
+var areaKm2 = ee.Image.pixelArea().divide(1e6);
+SITES.forEach(function(S){
+  var aoi = ee.Geometry.Rectangle(S.r);
+  var y = parseInt(S.s.substr(0,4),10);
+  var evCol = getS1(aoi,S.o).filterDate(S.s,S.e);
+  print(S.n + ' — event scenes (' + S.peak + ')',
+    evCol.aggregate_array('system:time_start').map(function(t){
+      return ee.Date(t).format('YYYY-MM-dd HH:mm');}));
+  var ev = makeStack(evCol, aoi);
+  var base = makeStack(getS1(aoi,S.o)
+      .filter(ee.Filter.calendarRange(y-N_YEARS, y-1, 'year'))
+      .filter(ee.Filter.calendarRange(doy(S.s), doy(S.e), 'day_of_year')), aoi);
+  var dVV = ev.select('VV').subtract(base.select('VV'));
+  var valid = ev.select('VV').mask().and(base.select('VV').mask());
+  var normalWater = base.classify(classifier).eq(1);
+  var minPix = Math.max(2, Math.ceil(MIN_HA*10000/(S.sc*S.sc)));
+  var maxCount = Math.min(1024, minPix+1);
+  var img = areaKm2.updateMask(valid).rename('imaged');
+  THRS.forEach(function(T){
+    var fl = dVV.lte(-T).and(normalWater.not()).updateMask(valid);
+    var ff = fl.reproject({crs:'EPSG:4326', scale:S.sc}).selfMask()
+      .connectedPixelCount(maxCount,true).gte(minPix).unmask(0).updateMask(valid);
+    img = img.addBands(areaKm2.updateMask(ff.eq(1)).rename('thr_'+String(T).replace('.','p')));
+  });
+  print(S.n + ' — area by dB threshold, no slope mask',
+    img.reduceRegion({reducer: ee.Reducer.sum(), geometry: aoi,
+      scale: S.sc, maxPixels: 1e10, tileScale: 8}));
+  print(S.n + ' — mean VV drop over AOI (dB)',
+    dVV.updateMask(valid).reduceRegion({reducer: ee.Reducer.mean(), geometry: aoi,
+      scale: S.sc, maxPixels: 1e10, tileScale: 8}));
+});

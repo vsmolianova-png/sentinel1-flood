@@ -48,7 +48,15 @@ var STATS_SCALE          = 200;
 var FLOOD_VV_DROP_DB    = 4.0;
 var EXCLUDE_PRE_WATER_P = 0.50;
 var MAX_SLOPE_DEG       = 5;
-var MIN_FLOOD_PIXELS    = 8;
+// Minimum flood patch, stated as a ground area and converted to a pixel
+// count at STATS_SCALE, so the rule means the same thing here as it does in
+// the published app. The floor of two pixels is what removes isolated
+// speckle. At STATS_SCALE = 200 one pixel is already 4 ha, so the floor
+// binds and the effective threshold is 8 ha; drop STATS_SCALE to 100 to
+// have MIN_FLOOD_HA honoured exactly, at four times the pixel count.
+var MIN_FLOOD_HA        = 5;
+var MIN_FLOOD_PIXELS    = Math.max(2,
+  Math.ceil(MIN_FLOOD_HA * 10000 / (STATS_SCALE * STATS_SCALE)));
 
 var bands = ['VV', 'VH', 'VV_VH_ratio', 'VV_texture', 'VH_texture', 'VV_minus_VH'];
 if (USE_TERRAIN_FEATURES) { bands = bands.concat(['HAND', 'slope']); }
@@ -191,7 +199,7 @@ var floodMonthly = floodBase.and(normalJuneWater.not())
   .updateMask(validMask).rename('flood');
 
 var floodFinal = floodMonthly.selfMask()
-  .connectedPixelCount(25, true)
+  .connectedPixelCount(MIN_FLOOD_PIXELS + 1, true)
   .gte(MIN_FLOOD_PIXELS)
   .unmask(0)
   .updateMask(validMask)

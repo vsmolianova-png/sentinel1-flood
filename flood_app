@@ -185,8 +185,8 @@ panel.add(yearsSlider);
 var thrSlider = ui.Slider({min: 1, max: 6, value: 3, step: 0.5, style: {width: '300px'}});
 panel.add(ui.Label('Anomaly threshold: VV drop below baseline (dB)'));
 panel.add(thrSlider);
-var patchSlider = ui.Slider({min: 1, max: 25, value: 8, step: 1, style: {width: '300px'}});
-panel.add(ui.Label('Minimum flood patch (10 m pixels; 8 = 0.08 ha)'));
+var patchSlider = ui.Slider({min: 0, max: 50, value: 5, step: 0.5, style: {width: '300px'}});
+panel.add(ui.Label('Minimum flood patch (hectares; 0 keeps everything but single pixels)'));
 panel.add(patchSlider);
 var passSelect = ui.Select({items: ['DESCENDING', 'ASCENDING'], value: 'DESCENDING',
   style: {width: '160px'}});
@@ -249,7 +249,7 @@ runButton.onClick(function() {
   var pass = passSelect.getValue();
   var nYears = yearsSlider.getValue();
   var thr = thrSlider.getValue();
-  var minPix = patchSlider.getValue();
+  var minHa = patchSlider.getValue();
   var eventYear = parseInt(start.substr(0, 4), 10);
   var doy0 = dayOfYear(start), doy1 = dayOfYear(end);
   if (doy1 < doy0) { status.setValue('The window must not cross a year boundary.'); return; }
@@ -322,11 +322,24 @@ runButton.onClick(function() {
         var flood = dVV.lte(-thr).and(normalWater.not()).and(slope.lt(MAX_SLOPE_DEG))
           .updateMask(valid);
 
-        // Minimum patch expressed as an AREA so the rule means the same thing
-        // on the map and in the statistics at any scale.
-        var patchArea = flood.selfMask().connectedPixelCount(25, true)
-          .multiply(ee.Image.pixelArea());
-        var floodFinal = patchArea.gte(minPix * 100 * 0.9)
+        // Minimum patch size. The hectares the user asked for are converted
+        // into a pixel count at the statistics scale, and the mask is
+        // reprojected to that scale first, so connectedPixelCount counts the
+        // same pixels the area sum will use. That is what keeps the map and
+        // the reported number in step at any zoom.
+        //
+        // The floor of two pixels is what removes isolated speckle, and it
+        // binds whenever the scale is coarse enough that a single pixel
+        // already covers the requested area. maxSize only has to reach one
+        // past the threshold, since all that matters is whether the patch
+        // gets there, and keeping it tight keeps the kernel cheap.
+        var minPixAtScale = Math.max(2,
+          Math.ceil(minHa * 10000 / (statsScale * statsScale)));
+        var maxCount = Math.min(1024, minPixAtScale + 1);
+        var floodAtScale = flood.reproject({crs: 'EPSG:4326', scale: statsScale});
+        var floodFinal = floodAtScale.selfMask()
+          .connectedPixelCount(maxCount, true)
+          .gte(minPixAtScale)
           .unmask(0).updateMask(valid).rename('flood');
 
         map.layers().reset();
@@ -373,10 +386,12 @@ runButton.onClick(function() {
             results.add(ui.Label('Baseline: ' + info.baseN + ' scene(s) from ' +
               years.join(', ') + ' — years with no scenes are simply absent'));
             results.add(ui.Label('Rule: VV ≥ ' + thr + ' dB below baseline, not normal water, ' +
-              'slope < ' + MAX_SLOPE_DEG + '°, patches ≥ ' + (minPix / 100).toFixed(2) + ' ha',
+              'slope < ' + MAX_SLOPE_DEG + '°, patches ≥ ' + minPixAtScale + ' pixels (' +
+              (minPixAtScale * statsScale * statsScale / 10000).toFixed(1) + ' ha), asked for ' +
+              minHa.toFixed(1) + ' ha',
               {color: '#555'}));
-            results.add(ui.Label('Areas computed at ' + statsScale + ' m; the map is drawn at ' +
-              'the zoom level\'s resolution, so the smallest patches can differ.',
+            results.add(ui.Label('Flood layer and areas are both computed at ' + statsScale +
+              ' m, which is set by the size of the area drawn.',
               {color: '#555'}));
             status.setValue('Done. Toggle layers in the map\'s layer list.');
             runButton.setDisabled(false);
